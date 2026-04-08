@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS school_config (
   academic_year TEXT NOT NULL DEFAULT '2025-2026',
   periods_per_day INTEGER NOT NULL DEFAULT 8,
   period_duration_minutes INTEGER NOT NULL DEFAULT 40,
-  school_days TEXT[] DEFAULT '{"Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"}',
+  school_days TEXT[] DEFAULT '{"Mon","Tue","Wed","Thu","Fri","Sat"}',
   emergency_leave_quota INTEGER DEFAULT 10,
   earned_leave_quota INTEGER DEFAULT 5,
   updated_at TIMESTAMPTZ DEFAULT NOW()

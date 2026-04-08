@@ -12,7 +12,8 @@ import {
   X,
   Clock,
   Coffee,
-  Calendar
+  Calendar,
+  BookOpen
 } from 'lucide-react'
 
 const ALL_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
@@ -49,11 +50,30 @@ export default function SettingsPage() {
   const [earnedLeaveQuota, setEarnedLeaveQuota] = useState(5)
   const [academicYear, setAcademicYear] = useState('')
 
+  // Main subjects
+  const [mainSubjects, setMainSubjects] = useState([
+    'English', 'Hindi', 'Math', 'Science', 'Computer',
+    'Chemistry', 'Biology', 'Physics', 'Social Studies'
+  ])
+  const [newMainSubject, setNewMainSubject] = useState('')
+  const [editingMainSubject, setEditingMainSubject] = useState(null)
+  const [editMainSubjectValue, setEditMainSubjectValue] = useState('')
+
+  // All subjects (global dropdown list)
+  const [allSubjects, setAllSubjects] = useState([
+    'Math', 'Science', 'English', 'Hindi', 'Social Studies',
+    'Computer', 'Art', 'Music', 'PE', 'Sanskrit',
+    'Chemistry', 'Biology', 'Physics'
+  ])
+  const [newSubject, setNewSubject] = useState('')
+  const [editingSubject, setEditingSubject] = useState(null)
+  const [editSubjectValue, setEditSubjectValue] = useState('')
+
   // Breaks
   const [breaks, setBreaks] = useState([])
-  const [breakForm, setBreakForm] = useState({ after_period: 1, duration: 15, label: '' })
+  const [breakForm, setBreakForm] = useState({ after_period: 1, duration_minutes: 15, label: '' })
   const [editingBreakId, setEditingBreakId] = useState(null)
-  const [editBreakForm, setEditBreakForm] = useState({ after_period: 1, duration: 15, label: '' })
+  const [editBreakForm, setEditBreakForm] = useState({ after_period: 1, duration_minutes: 15, label: '' })
 
   useEffect(() => {
     fetchData()
@@ -71,11 +91,13 @@ export default function SettingsPage() {
         const c = configRes.data
         setConfigId(c.id)
         setPeriodsPerDay(c.periods_per_day ?? 8)
-        setPeriodDuration(c.period_duration ?? 40)
+        setPeriodDuration(c.period_duration_minutes ?? 40)
         setSchoolDays(c.school_days ?? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'])
         setEmergencyLeaveQuota(c.emergency_leave_quota ?? 10)
         setEarnedLeaveQuota(c.earned_leave_quota ?? 5)
         setAcademicYear(c.academic_year ?? '')
+        if (c.main_subjects?.length) setMainSubjects(c.main_subjects)
+        if (c.all_subjects?.length) setAllSubjects(c.all_subjects)
       }
 
       setBreaks(breaksRes.data || [])
@@ -98,11 +120,12 @@ export default function SettingsPage() {
         .from('school_config')
         .update({
           periods_per_day: periodsPerDay,
-          period_duration: periodDuration,
+          period_duration_minutes: periodDuration,
           school_days: schoolDays,
           emergency_leave_quota: emergencyLeaveQuota,
           earned_leave_quota: earnedLeaveQuota,
           academic_year: academicYear,
+          main_subjects: mainSubjects,
         })
         .eq('id', configId)
 
@@ -131,11 +154,11 @@ export default function SettingsPage() {
     try {
       const { error } = await supabase.from('breaks').insert({
         after_period: breakForm.after_period,
-        duration: breakForm.duration,
+        duration_minutes: breakForm.duration_minutes,
         label: breakForm.label.trim(),
       })
       if (error) throw error
-      setBreakForm({ after_period: 1, duration: 15, label: '' })
+      setBreakForm({ after_period: 1, duration_minutes: 15, label: '' })
       const { data } = await supabase.from('breaks').select('*').order('after_period')
       setBreaks(data || [])
       setToast({ message: 'Break added', type: 'success' })
@@ -151,7 +174,7 @@ export default function SettingsPage() {
         .from('breaks')
         .update({
           after_period: editBreakForm.after_period,
-          duration: editBreakForm.duration,
+          duration_minutes: editBreakForm.duration_minutes,
           label: editBreakForm.label.trim(),
         })
         .eq('id', id)
@@ -182,7 +205,7 @@ export default function SettingsPage() {
     setEditingBreakId(brk.id)
     setEditBreakForm({
       after_period: brk.after_period,
-      duration: brk.duration,
+      duration_minutes: brk.duration_minutes,
       label: brk.label || '',
     })
   }
@@ -370,8 +393,8 @@ export default function SettingsPage() {
                 type="number"
                 min={5}
                 max={60}
-                value={breakForm.duration}
-                onChange={(e) => setBreakForm({ ...breakForm, duration: parseInt(e.target.value) || 15 })}
+                value={breakForm.duration_minutes}
+                onChange={(e) => setBreakForm({ ...breakForm, duration_minutes: parseInt(e.target.value) || 15 })}
                 className="w-28 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
               />
             </div>
@@ -441,8 +464,8 @@ export default function SettingsPage() {
                               type="number"
                               min={5}
                               max={60}
-                              value={editBreakForm.duration}
-                              onChange={(e) => setEditBreakForm({ ...editBreakForm, duration: parseInt(e.target.value) || 15 })}
+                              value={editBreakForm.duration_minutes}
+                              onChange={(e) => setEditBreakForm({ ...editBreakForm, duration_minutes: parseInt(e.target.value) || 15 })}
                               className="w-20 px-2 py-1 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
                             />
                           </td>
@@ -467,7 +490,7 @@ export default function SettingsPage() {
                         <>
                           <td className="px-6 py-3 font-medium text-gray-900">{brk.label}</td>
                           <td className="px-6 py-3 text-gray-600">After Period {brk.after_period}</td>
-                          <td className="px-6 py-3 text-gray-600">{brk.duration} min</td>
+                          <td className="px-6 py-3 text-gray-600">{brk.duration_minutes} min</td>
                           <td className="px-6 py-3 text-right">
                             <div className="flex items-center justify-end gap-2">
                               <button
@@ -492,6 +515,248 @@ export default function SettingsPage() {
               </table>
             </div>
           )}
+        </div>
+      </div>
+
+      {/* All Subjects */}
+      <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+        <div className="px-6 py-4 border-b border-gray-200 flex items-center gap-2">
+          <BookOpen className="w-5 h-5 text-gray-400" />
+          <div>
+            <h2 className="text-lg font-semibold text-gray-900">Subjects</h2>
+            <p className="text-xs text-gray-500 mt-0.5">These appear in all subject dropdowns across the app (timetable, teacher expertise, etc.)</p>
+          </div>
+        </div>
+        <div className="px-6 py-4 space-y-4">
+          <form
+            onSubmit={e => {
+              e.preventDefault()
+              const val = newSubject.trim()
+              if (!val || allSubjects.includes(val)) return
+              setAllSubjects(prev => [...prev, val].sort())
+              setNewSubject('')
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={newSubject}
+              onChange={e => setNewSubject(e.target.value)}
+              placeholder="Add subject name…"
+              className="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!newSubject.trim() || allSubjects.includes(newSubject.trim())}
+              className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              <Plus className="w-4 h-4" /> Add
+            </button>
+          </form>
+
+          <div className="flex flex-wrap gap-2">
+            {allSubjects.map(subj => (
+              <div key={subj} className="flex items-center gap-1 bg-gray-50 border border-gray-200 rounded-lg px-3 py-1.5">
+                {editingSubject === subj ? (
+                  <>
+                    <input
+                      autoFocus
+                      type="text"
+                      value={editSubjectValue}
+                      onChange={e => setEditSubjectValue(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          const val = editSubjectValue.trim()
+                          if (val && !allSubjects.includes(val))
+                            setAllSubjects(prev => prev.map(s => s === subj ? val : s).sort())
+                          setEditingSubject(null)
+                        }
+                        if (e.key === 'Escape') setEditingSubject(null)
+                      }}
+                      className="text-sm border border-gray-300 rounded px-1.5 py-0.5 w-28 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                    <button
+                      onClick={() => {
+                        const val = editSubjectValue.trim()
+                        if (val && !allSubjects.includes(val))
+                          setAllSubjects(prev => prev.map(s => s === subj ? val : s).sort())
+                        setEditingSubject(null)
+                      }}
+                      className="text-green-600 hover:text-green-700 p-0.5"
+                    ><Check className="w-3.5 h-3.5" /></button>
+                    <button onClick={() => setEditingSubject(null)} className="text-gray-400 hover:text-gray-600 p-0.5">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-sm font-medium text-gray-700">{subj}</span>
+                    <button
+                      onClick={() => { setEditingSubject(subj); setEditSubjectValue(subj) }}
+                      className="text-gray-400 hover:text-gray-600 p-0.5 ml-1"
+                    ><Pencil className="w-3 h-3" /></button>
+                    <button
+                      onClick={() => setAllSubjects(prev => prev.filter(s => s !== subj))}
+                      className="text-gray-300 hover:text-red-500 p-0.5"
+                    ><X className="w-3 h-3" /></button>
+                  </>
+                )}
+              </div>
+            ))}
+            {allSubjects.length === 0 && (
+              <p className="text-sm text-gray-400">No subjects added yet.</p>
+            )}
+          </div>
+
+          <div className="flex justify-end pt-2 border-t border-gray-100">
+            <button
+              onClick={async () => {
+                if (!configId) return
+                setSaving(true)
+                try {
+                  const { error } = await supabase.from('school_config').update({ all_subjects: allSubjects }).eq('id', configId)
+                  if (error) throw error
+                  setToast({ message: 'Subjects saved', type: 'success' })
+                } catch (err) {
+                  setToast({ message: err.message || 'Failed to save', type: 'error' })
+                } finally {
+                  setSaving(false)
+                }
+              }}
+              disabled={saving}
+              className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors"
+            >
+              {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              Save Subjects
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Subjects */}
+      <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+        <div className="px-6 py-4 border-b border-gray-200 flex items-center gap-2">
+          <BookOpen className="w-5 h-5 text-gray-400" />
+          <div>
+            <h2 className="text-lg font-semibold text-gray-900">Main Subjects</h2>
+            <p className="text-xs text-gray-500 mt-0.5">Main subjects can have up to 2 periods per day. Others are limited to 1.</p>
+          </div>
+        </div>
+
+        <div className="px-6 py-4 space-y-4">
+          {/* Add new */}
+          <form
+            onSubmit={e => {
+              e.preventDefault()
+              const val = newMainSubject.trim()
+              if (!val || mainSubjects.includes(val)) return
+              setMainSubjects(prev => [...prev, val])
+              setNewMainSubject('')
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={newMainSubject}
+              onChange={e => setNewMainSubject(e.target.value)}
+              placeholder="Add subject name…"
+              className="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!newMainSubject.trim() || mainSubjects.includes(newMainSubject.trim())}
+              className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              <Plus className="w-4 h-4" /> Add
+            </button>
+          </form>
+
+          {/* List */}
+          <div className="flex flex-wrap gap-2">
+            {mainSubjects.map(subj => (
+              <div key={subj} className="flex items-center gap-1 bg-blue-50 border border-blue-200 rounded-lg px-3 py-1.5">
+                {editingMainSubject === subj ? (
+                  <>
+                    <input
+                      autoFocus
+                      type="text"
+                      value={editMainSubjectValue}
+                      onChange={e => setEditMainSubjectValue(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          const val = editMainSubjectValue.trim()
+                          if (val && !mainSubjects.includes(val)) {
+                            setMainSubjects(prev => prev.map(s => s === subj ? val : s))
+                          }
+                          setEditingMainSubject(null)
+                        }
+                        if (e.key === 'Escape') setEditingMainSubject(null)
+                      }}
+                      className="text-sm border border-blue-300 rounded px-1.5 py-0.5 w-28 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                    <button
+                      onClick={() => {
+                        const val = editMainSubjectValue.trim()
+                        if (val && !mainSubjects.includes(val)) {
+                          setMainSubjects(prev => prev.map(s => s === subj ? val : s))
+                        }
+                        setEditingMainSubject(null)
+                      }}
+                      className="text-green-600 hover:text-green-700 p-0.5"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
+                    <button onClick={() => setEditingMainSubject(null)} className="text-gray-400 hover:text-gray-600 p-0.5">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-sm font-medium text-blue-800">{subj}</span>
+                    <button
+                      onClick={() => { setEditingMainSubject(subj); setEditMainSubjectValue(subj) }}
+                      className="text-blue-400 hover:text-blue-600 p-0.5 ml-1"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                    <button
+                      onClick={() => setMainSubjects(prev => prev.filter(s => s !== subj))}
+                      className="text-blue-300 hover:text-red-500 p-0.5"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </>
+                )}
+              </div>
+            ))}
+            {mainSubjects.length === 0 && (
+              <p className="text-sm text-gray-400">No main subjects configured. All subjects will be limited to 1 period per day.</p>
+            )}
+          </div>
+
+          {/* Save button */}
+          <div className="flex justify-end pt-2 border-t border-gray-100">
+            <button
+              onClick={async () => {
+                if (!configId) return
+                setSaving(true)
+                try {
+                  const { error } = await supabase.from('school_config').update({ main_subjects: mainSubjects }).eq('id', configId)
+                  if (error) throw error
+                  setToast({ message: 'Main subjects saved', type: 'success' })
+                } catch (err) {
+                  setToast({ message: err.message || 'Failed to save', type: 'error' })
+                } finally {
+                  setSaving(false)
+                }
+              }}
+              disabled={saving}
+              className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors"
+            >
+              {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              Save Main Subjects
+            </button>
+          </div>
         </div>
       </div>
     </div>

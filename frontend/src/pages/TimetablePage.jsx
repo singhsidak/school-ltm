@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import {
   Clock,
@@ -15,7 +16,7 @@ import {
   ChevronDown
 } from 'lucide-react'
 
-const PREDEFINED_SUBJECTS = [
+const FALLBACK_SUBJECTS = [
   'Math', 'Science', 'English', 'Hindi', 'Social Studies',
   'Computer', 'Art', 'Music', 'PE', 'Sanskrit'
 ]
@@ -40,6 +41,319 @@ function Toast({ message, type = 'success', onClose }) {
   )
 }
 
+// ─── Preview Modal ────────────────────────────────────────────────
+function PreviewModal({ previewData, classSubjects, mainSubjects, days, periodsPerDay, breaks, keepManual, onKeepManualChange, onConfirm, onRegenerate, onCancel, confirming, generating, teacherAssignments, allClassSlots, classId }) {
+  const { skipped, warnings } = previewData
+  const [editableSlots, setEditableSlots] = useState(previewData.slots)
+  const [activeCell, setActiveCell] = useState(null) // { day, period }
+
+  // Sync when previewData.slots changes (e.g. after regenerate)
+  useEffect(() => { setEditableSlots(previewData.slots) }, [previewData.slots])
+
+  const subjectNames = classSubjects.map(cs => cs.subject)
+  const [validationError, setValidationError] = useState(null)
+
+  function getSlot(day, period) {
+    return editableSlots.find(s => s.day === day && s.period_number === period)
+  }
+
+  function getBreakAfter(period) {
+    return breaks.find(b => b.after_period === period)
+  }
+
+  // Returns an error string if placing subject in (day, period) violates constraints, else null
+  function validatePlacement(day, period, subject, slots) {
+    // Exclude the current cell from counts (we're replacing it)
+    const otherSlots = slots.filter(s => !(s.day === day && s.period_number === period))
+
+    // Main subjects allow max 2/day, others max 1/day
+    const maxPerDay = mainSubjects.includes(subject) ? 2 : 1
+    const countOnDay = otherSlots.filter(s => s.day === day && s.subject === subject).length
+    if (countOnDay >= maxPerDay) {
+      return `${subject} already has ${countOnDay} period(s) on ${day} (max ${maxPerDay} per day${maxPerDay === 1 ? ' — not a main subject' : ''})`
+    }
+
+    // Check periods_per_week limit from class_subjects config
+    const subjectConfig = classSubjects.find(cs => cs.subject === subject)
+    if (subjectConfig?.periods_per_week) {
+      const countInWeek = otherSlots.filter(s => s.subject === subject).length
+      if (countInWeek >= subjectConfig.periods_per_week) {
+        return `${subject} already has ${countInWeek}/${subjectConfig.periods_per_week} periods this week (limit reached)`
+      }
+    }
+
+    // Teacher checks
+    const assignment = (teacherAssignments || []).find(a => a.subject === subject)
+    if (assignment?.teacher_id) {
+      const tid = assignment.teacher_id
+      const teacherName = assignment.teachers?.name || 'This teacher'
+
+      // Max periods per day for teacher (count across THIS class's editable slots)
+      const teacherDayCount = otherSlots.filter(s => {
+        const a2 = (teacherAssignments || []).find(a => a.subject === s.subject)
+        return a2?.teacher_id === tid && s.day === day
+      }).length
+      const maxPpd = assignment.teachers?.max_periods_per_day || 999
+      if (teacherDayCount >= maxPpd) {
+        return `${teacherName} already has ${teacherDayCount} period(s) on ${day} (max ${maxPpd}/day)`
+      }
+
+      // Cross-class: teacher already assigned to another class at this day+period
+      const conflict = (allClassSlots || []).find(s =>
+        s.teacher_id === tid && s.day === day && s.period_number === period && s.class_id !== classId
+      )
+      if (conflict) {
+        return `${teacherName} already has a class on ${day} Period ${period} (another class)`
+      }
+    }
+
+    return null
+  }
+
+  function handleCellClick(day, period) {
+    const key = `${day}-${period}`
+    setValidationError(null)
+    setActiveCell(prev => (prev === key ? null : key))
+  }
+
+  function handlePickSubject(day, period, subject) {
+    if (subject === null) {
+      setEditableSlots(prev => prev.filter(s => !(s.day === day && s.period_number === period)))
+      setActiveCell(null)
+      setValidationError(null)
+      return
+    }
+
+    // Validate before applying
+    const err = validatePlacement(day, period, subject, editableSlots)
+    if (err) {
+      setValidationError(err)
+      return
+    }
+
+    const existing = editableSlots.find(s => s.day === day && s.period_number === period)
+    if (existing) {
+      setEditableSlots(prev => prev.map(s =>
+        s.day === day && s.period_number === period ? { ...s, subject } : s
+      ))
+    } else {
+      const template = editableSlots[0] || previewData.slots[0]
+      setEditableSlots(prev => [...prev, { ...template, day, period_number: period, subject, teacher_id: null }])
+    }
+    setActiveCell(null)
+    setValidationError(null)
+  }
+
+  // Which subjects are blocked for a given (day, period) cell
+  // Returns Map<subject, errorString> for all blocked subjects
+  function getBlockedSubjects(day, period) {
+    const blocked = new Map()
+    subjectNames.forEach(subj => {
+      const err = validatePlacement(day, period, subj, editableSlots)
+      if (err) blocked.set(subj, err)
+    })
+    return blocked
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setActiveCell(null)}>
+      <div className="bg-white rounded-xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col" onClick={e => e.stopPropagation()}>
+        {/* Header */}
+        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200">
+          <div>
+            <h2 className="text-lg font-semibold text-gray-900">Preview Generated Timetable</h2>
+            <p className="text-xs text-gray-500 mt-0.5">Click any cell to edit · Review before saving — this has not been applied yet</p>
+          </div>
+          <button onClick={onCancel} className="text-gray-400 hover:text-gray-600"><X className="w-5 h-5" /></button>
+        </div>
+
+        {/* Warnings */}
+        {(warnings?.length > 0 || skipped?.length > 0) && (
+          <div className="px-6 py-3 bg-amber-50 border-b border-amber-200 space-y-1">
+            {warnings?.map((w, i) => (
+              <p key={i} className="text-xs text-amber-700 flex items-center gap-1"><AlertCircle className="w-3 h-3 shrink-0" />{w}</p>
+            ))}
+            {skipped?.map((s, i) => (
+              <p key={i} className="text-xs text-red-600 flex items-center gap-1"><AlertCircle className="w-3 h-3 shrink-0" />Could not place <strong>{s.subject}</strong>: {s.reason}</p>
+            ))}
+          </div>
+        )}
+
+        {/* Keep manual checkbox */}
+        <div className="px-6 py-3 border-b border-gray-100 flex items-center gap-2">
+          <input
+            id="keep-manual"
+            type="checkbox"
+            checked={keepManual}
+            onChange={e => onKeepManualChange(e.target.checked)}
+            className="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+          />
+          <label htmlFor="keep-manual" className="text-sm text-gray-700">Keep manually placed slots (only fill empty slots)</label>
+          {keepManual && <span className="text-xs text-blue-600 ml-1">— regenerating with this option…</span>}
+        </div>
+
+        {/* Grid */}
+        <div className="flex-1 overflow-auto px-6 py-4">
+          <table className="w-full text-sm border-collapse">
+            <thead>
+              <tr className="bg-gray-50">
+                <th className="px-3 py-2 text-left font-medium text-gray-500 border-b border-r border-gray-200 w-16">Period</th>
+                {days.map(day => (
+                  <th key={day} className="px-3 py-2 text-center font-medium text-gray-500 border-b border-r border-gray-200 last:border-r-0">{day}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {Array.from({ length: periodsPerDay }, (_, i) => i + 1).flatMap(period => {
+                const breakInfo = getBreakAfter(period - 1)
+                const rows = []
+                if (breakInfo) {
+                  rows.push(
+                    <tr key={`break-${breakInfo.id}`} className="bg-gray-100">
+                      <td colSpan={days.length + 1} className="px-3 py-1.5 text-center text-xs font-medium text-gray-500 border-b border-gray-200">
+                        {breakInfo.label} ({breakInfo.duration_minutes} min)
+                      </td>
+                    </tr>
+                  )
+                }
+                rows.push(
+                  <tr key={`period-${period}`}>
+                    <td className="px-3 py-2 font-medium text-gray-600 border-b border-r border-gray-200 text-center text-xs">P{period}</td>
+                    {days.map(day => {
+                      const slot = getSlot(day, period)
+                      const cellKey = `${day}-${period}`
+                      const isOpen = activeCell === cellKey
+                      return (
+                        <td key={cellKey} className="px-2 py-2 border-b border-r border-gray-200 last:border-r-0 text-center">
+                          <div className="relative">
+                            <button
+                              onClick={() => handleCellClick(day, period)}
+                              className={`w-full text-xs rounded px-1 py-1 transition-colors ${
+                                slot
+                                  ? 'font-medium text-gray-800 bg-blue-50 hover:bg-blue-100'
+                                  : 'text-gray-300 hover:bg-gray-50 hover:text-gray-400'
+                              } ${isOpen ? 'ring-2 ring-blue-400' : ''}`}
+                            >
+                              {slot ? slot.subject : '--'}
+                            </button>
+                            {isOpen && (() => {
+                              const blocked = getBlockedSubjects(day, period)
+                              return (
+                                <div className="absolute z-10 top-full left-1/2 -translate-x-1/2 mt-1 bg-white border border-gray-200 rounded-lg shadow-lg min-w-[160px] py-1 text-left">
+                                  {validationError && (
+                                    <div className="px-3 py-1.5 text-xs text-red-600 bg-red-50 border-b border-red-100 flex items-center gap-1">
+                                      <AlertCircle className="w-3 h-3 shrink-0" />{validationError}
+                                    </div>
+                                  )}
+                                  {subjectNames.map(subj => {
+                                    const isBlocked = blocked.has(subj)
+                                    const isCurrent = slot?.subject === subj
+                                    return (
+                                      <button
+                                        key={subj}
+                                        onClick={() => !isBlocked && handlePickSubject(day, period, subj)}
+                                        title={isBlocked ? blocked.get(subj) : undefined}
+                                        className={`w-full px-3 py-1.5 text-xs text-left transition-colors flex items-center justify-between gap-2 ${
+                                          isCurrent
+                                            ? 'bg-blue-50 text-blue-700 font-medium'
+                                            : isBlocked
+                                            ? 'text-gray-300 cursor-not-allowed'
+                                            : 'text-gray-700 hover:bg-blue-50 hover:text-blue-700'
+                                        }`}
+                                      >
+                                        {subj}
+                                        {isBlocked && <span className="text-[10px] text-gray-300">max</span>}
+                                      </button>
+                                    )
+                                  })}
+                                  {slot && (
+                                    <>
+                                      <div className="border-t border-gray-100 my-1" />
+                                      <button
+                                        onClick={() => handlePickSubject(day, period, null)}
+                                        className="w-full px-3 py-1.5 text-xs text-left text-red-500 hover:bg-red-50 transition-colors"
+                                      >
+                                        Clear slot
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              )
+                            })()}
+                          </div>
+                        </td>
+                      )
+                    })}
+                  </tr>
+                )
+                return rows
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between px-6 py-4 border-t border-gray-200">
+          <div className="text-xs text-gray-500 space-y-0.5">
+            <p>{editableSlots.length} of {periodsPerDay * days.length} slots filled</p>
+            {periodsPerDay * days.length - editableSlots.length > 0 && (
+              <p className="text-amber-600">
+                {periodsPerDay * days.length - editableSlots.length} slot(s) empty — total periods/week across subjects is less than available slots
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button onClick={onCancel} className="px-4 py-2 text-sm text-gray-600 border border-gray-300 rounded-lg hover:bg-gray-50">Cancel</button>
+            <button
+              onClick={onRegenerate}
+              disabled={generating}
+              className="flex items-center gap-2 px-4 py-2 text-sm text-blue-600 border border-blue-300 rounded-lg hover:bg-blue-50 disabled:opacity-50"
+            >
+              {generating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+              Regenerate
+            </button>
+            <button
+              onClick={() => onConfirm(editableSlots)}
+              disabled={confirming || editableSlots.length === 0}
+              className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50"
+            >
+              {confirming ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+              Confirm & Save
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ─── Missing Teacher Warning Modal ────────────────────────────────
+function MissingTeacherModal({ subjects, onCancel }) {
+  const navigate = useNavigate()
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div className="bg-white rounded-xl shadow-2xl w-full max-w-md p-6">
+        <div className="flex items-start gap-3 mb-4">
+          <AlertCircle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="text-base font-semibold text-gray-900">Missing Teacher Assignments</h3>
+            <p className="text-sm text-gray-500 mt-1">The following subjects have no teacher assigned. Slots will be created without a teacher.</p>
+          </div>
+        </div>
+        <ul className="mb-5 space-y-1">
+          {subjects.map(s => (
+            <li key={s} className="text-sm text-amber-700 bg-amber-50 rounded px-3 py-1.5">{s}</li>
+          ))}
+        </ul>
+        <div className="flex justify-end gap-2">
+          <button onClick={onCancel} className="px-4 py-2 text-sm text-gray-600 border border-gray-300 rounded-lg hover:bg-gray-50">Cancel</button>
+          <button onClick={() => navigate('/assignments')} className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700">Go to Assignments</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ─── Tab 1: Timetable Grid ────────────────────────────────────────
 function TimetableGrid() {
   const [config, setConfig] = useState(null)
@@ -49,11 +363,21 @@ function TimetableGrid() {
   const [slots, setSlots] = useState([])
   const [classSubjects, setClassSubjects] = useState([])
   const [assignments, setAssignments] = useState([])
+  const [allClassSlots, setAllClassSlots] = useState([]) // slots across ALL classes for teacher conflict check
+  const [coverageMap, setCoverageMap] = useState({}) // key: "day-period" -> coverage record
+  const [unsolvedConflictSet, setUnsolvedConflictSet] = useState(new Set()) // key: "day-period" with no substitute
+  const [editMode, setEditMode] = useState(false)
+  const [coveragePopup, setCoveragePopup] = useState(null) // coverage record to show in popup
+  const [liveValidationError, setLiveValidationError] = useState(null)
   const [loading, setLoading] = useState(true)
   const [generating, setGenerating] = useState(false)
+  const [confirming, setConfirming] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [activeCell, setActiveCell] = useState(null) // { day, period }
   const [toast, setToast] = useState(null)
+  const [previewData, setPreviewData] = useState(null)   // preview modal data
+  const [keepManual, setKeepManual] = useState(false)    // keep existing slots option
+  const [missingTeachers, setMissingTeachers] = useState(null) // warning modal
 
   useEffect(() => {
     fetchInitialData()
@@ -68,14 +392,16 @@ function TimetableGrid() {
   async function fetchInitialData() {
     setLoading(true)
     try {
-      const [configRes, breaksRes, classesRes] = await Promise.all([
+      const [configRes, breaksRes, classesRes, allSlotsRes] = await Promise.all([
         supabase.from('school_config').select('*').limit(1).single(),
         supabase.from('breaks').select('*').order('after_period'),
         supabase.from('classes').select('*').order('sort_order'),
+        supabase.from('timetable_slots').select('class_id, day, period_number, teacher_id'),
       ])
       setConfig(configRes.data)
       setBreaks(breaksRes.data || [])
       setClasses(classesRes.data || [])
+      setAllClassSlots(allSlotsRes.data || [])
       if (classesRes.data?.length > 0) {
         setSelectedClassId(classesRes.data[0].id)
       }
@@ -88,14 +414,62 @@ function TimetableGrid() {
 
   async function fetchClassData(classId) {
     try {
-      const [slotsRes, subjectsRes, assignmentsRes] = await Promise.all([
+      // Compute this week's date range for leave lookup
+      const today = new Date()
+      const dow = today.getDay()
+      const monday = new Date(today)
+      monday.setDate(today.getDate() - (dow === 0 ? 6 : dow - 1))
+      const sunday = new Date(monday)
+      sunday.setDate(monday.getDate() + 6)
+      const weekStart = monday.toISOString().slice(0, 10)
+      const weekEnd = sunday.toISOString().slice(0, 10)
+
+      const [slotsRes, subjectsRes, assignmentsRes, coverageRes, allSlotsRes, leavesRes] = await Promise.all([
         supabase.from('timetable_slots').select('*, teachers(name)').eq('class_id', classId),
         supabase.from('class_subjects').select('*').eq('class_id', classId),
-        supabase.from('teaching_assignments').select('*, teachers(name)').eq('class_id', classId),
+        supabase.from('teaching_assignments').select('*, teachers(name, max_periods_per_day)').eq('class_id', classId),
+        supabase.from('leave_coverage').select('*, original_teacher:teachers!leave_coverage_original_teacher_id_fkey(name), substitute_teacher:teachers!leave_coverage_substitute_teacher_id_fkey(name), leave_records(duration, leave_type)').eq('class_id', classId).eq('status', 'resolved'),
+        supabase.from('timetable_slots').select('class_id, day, period_number, teacher_id'),
+        supabase.from('leave_records').select('teacher_id, date').gte('date', weekStart).lte('date', weekEnd),
       ])
-      setSlots(slotsRes.data || [])
+
+      const fetchedSlots = slotsRes.data || []
+      const resolvedCoverage = coverageRes.data || []
+      const leaves = leavesRes.data || []
+
+      setSlots(fetchedSlots)
       setClassSubjects(subjectsRes.data || [])
       setAssignments(assignmentsRes.data || [])
+      setAllClassSlots(allSlotsRes.data || [])
+
+      // Build resolved coverage set: "day-period" keys already handled
+      const resolvedKeys = new Set(resolvedCoverage.map(c => `${c.day}-${c.period_number}`))
+      setCoverageMap(Object.fromEntries(resolvedCoverage.map(c => [`${c.day}-${c.period_number}`, c])))
+
+      // Build conflict set: slots where teacher is on leave this week AND no resolved substitute
+      // weekISODates maps abbr -> ISO date; timetable days are full names stored in slots
+      const abbrs = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+      const fullNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+      // map full day name -> ISO date for this week
+      const dayToISO = {}
+      abbrs.forEach((_abbr, i) => {
+        const d = new Date(monday)
+        d.setDate(monday.getDate() + i)
+        dayToISO[fullNames[i]] = d.toISOString().slice(0, 10)
+      })
+
+      const leaveSet = new Set(leaves.map(l => `${l.teacher_id}|${l.date}`))
+      const conflicts = new Set()
+      fetchedSlots.forEach(s => {
+        if (!s.teacher_id) return
+        const isoDate = dayToISO[s.day]
+        if (!isoDate) return
+        if (leaveSet.has(`${s.teacher_id}|${isoDate}`)) {
+          const key = `${s.day}-${s.period_number}`
+          if (!resolvedKeys.has(key)) conflicts.add(key)
+        }
+      })
+      setUnsolvedConflictSet(conflicts)
     } catch (err) {
       console.error('Error fetching class data:', err)
     }
@@ -109,12 +483,82 @@ function TimetableGrid() {
     return breaks.find(b => b.after_period === period)
   }
 
+  function validateLiveEdit(day, period, subject) {
+    const mainSubjects = new Set(config?.main_subjects || [])
+    // Exclude the current cell
+    const otherSlots = slots.filter(s => !(s.day === day && s.period_number === period))
+
+    // Per-day subject limit
+    const maxPerDay = mainSubjects.has(subject) ? 2 : 1
+    const countOnDay = otherSlots.filter(s => s.day === day && s.subject === subject).length
+    if (countOnDay >= maxPerDay) {
+      return `${subject} already has ${countOnDay} period(s) on ${day} (max ${maxPerDay}/day${maxPerDay === 1 ? ' — not a main subject' : ''})`
+    }
+
+    // Per-week subject limit
+    const subjectConfig = classSubjects.find(cs => cs.subject === subject)
+    if (subjectConfig?.periods_per_week) {
+      const countInWeek = otherSlots.filter(s => s.subject === subject).length
+      if (countInWeek >= subjectConfig.periods_per_week) {
+        return `${subject} already has ${countInWeek}/${subjectConfig.periods_per_week} periods this week (limit reached)`
+      }
+    }
+
+    // Teacher checks
+    const assignment = assignments.find(a => a.subject === subject)
+    if (assignment?.teacher_id) {
+      const tid = assignment.teacher_id
+      const teacherName = assignment.teachers?.name || 'This teacher'
+      const maxPpd = assignment.teachers?.max_periods_per_day || 999
+
+      // Count teacher's periods on this day across ALL subjects for this class
+      const teacherDayCount = otherSlots.filter(s => {
+        const a2 = assignments.find(a => a.subject === s.subject)
+        return a2?.teacher_id === tid && s.day === day
+      }).length
+      if (teacherDayCount >= maxPpd) {
+        return `${teacherName} already has ${teacherDayCount} period(s) on ${day} (max ${maxPpd}/day)`
+      }
+
+      // Cross-class: teacher already booked at this day+period in another class
+      const conflict = allClassSlots.find(s =>
+        s.teacher_id === tid && s.day === day && s.period_number === period && s.class_id !== selectedClassId
+      )
+      if (conflict) {
+        return `${teacherName} already has a class on ${day} Period ${period} in another class`
+      }
+    }
+
+    return null
+  }
+
+  async function handleClearSlot(day, period) {
+    setActiveCell(null)
+    const { error } = await supabase
+      .from('timetable_slots')
+      .delete()
+      .eq('class_id', selectedClassId)
+      .eq('day', day)
+      .eq('period_number', period)
+    if (error) {
+      setToast({ message: 'Failed to clear slot', type: 'error' })
+      return
+    }
+    await fetchClassData(selectedClassId)
+  }
+
   async function handleSelectSubject(day, period, subject) {
+    const err = validateLiveEdit(day, period, subject)
+    if (err) {
+      setLiveValidationError({ day, period, message: err })
+      return
+    }
+    setLiveValidationError(null)
     setActiveCell(null)
     const assignment = assignments.find(a => a.subject === subject)
     const teacher_id = assignment?.teacher_id || null
 
-    const { data, error } = await supabase
+    const { error } = await supabase
       .from('timetable_slots')
       .upsert(
         { class_id: selectedClassId, day, period_number: period, subject, teacher_id },
@@ -127,24 +571,92 @@ function TimetableGrid() {
       return
     }
 
-    // Refresh slots
     await fetchClassData(selectedClassId)
     setToast({ message: `Set ${subject} for ${day} Period ${period}`, type: 'success' })
   }
 
-  async function handleAutoGenerate() {
-    if (!selectedClassId) return
+  async function doGenerate(keepExisting) {
     setGenerating(true)
     try {
-      const res = await fetch('/api/timetable/generate/' + selectedClassId, { method: 'POST' })
-      if (!res.ok) throw new Error('Generation failed')
-      await fetchClassData(selectedClassId)
-      setToast({ message: 'Timetable generated successfully', type: 'success' })
+      const body = { keep_existing: keepExisting }
+      if (keepExisting) {
+        body.existing_slots = slots.map(s => ({
+          class_id: s.class_id,
+          day: s.day,
+          period_number: s.period_number,
+          subject: s.subject,
+          teacher_id: s.teacher_id,
+        }))
+      }
+      const res = await fetch('/api/timetable/generate/' + selectedClassId, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(err.detail || 'Generation failed')
+      }
+      const data = await res.json()
+      // If keeping manual, merge existing slots + new generated slots for preview
+      if (keepExisting) {
+        const existingSlotObjs = slots.map(s => ({
+          class_id: s.class_id, day: s.day, period_number: s.period_number,
+          subject: s.subject, teacher_id: s.teacher_id,
+        }))
+        setPreviewData({ ...data, slots: [...existingSlotObjs, ...data.slots] })
+      } else {
+        setPreviewData(data)
+      }
     } catch (err) {
       setToast({ message: err.message || 'Failed to generate timetable', type: 'error' })
     } finally {
       setGenerating(false)
     }
+  }
+
+  function handleAutoGenerate() {
+    if (!selectedClassId) return
+    // Improvement 7: pre-flight check for missing teacher assignments
+    const unassigned = classSubjects
+      .filter(cs => !assignments.find(a => a.subject === cs.subject))
+      .map(cs => cs.subject)
+    if (unassigned.length > 0) {
+      setMissingTeachers(unassigned)
+    } else {
+      doGenerate(keepManual)
+    }
+  }
+
+  async function handleConfirmPreview(editedSlots) {
+    if (!previewData) return
+    setConfirming(true)
+    try {
+      const res = await fetch('/api/timetable/confirm/' + selectedClassId, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slots: editedSlots ?? previewData.slots }),
+      })
+      if (!res.ok) throw new Error('Failed to save timetable')
+      setPreviewData(null)
+      await fetchClassData(selectedClassId)
+      const skippedCount = previewData.skipped?.length || 0
+      setToast({
+        message: skippedCount > 0
+          ? `Timetable saved. ${skippedCount} subject(s) could not be placed.`
+          : 'Timetable generated and saved successfully',
+        type: skippedCount > 0 ? 'error' : 'success',
+      })
+    } catch (err) {
+      setToast({ message: err.message || 'Failed to save timetable', type: 'error' })
+    } finally {
+      setConfirming(false)
+    }
+  }
+
+  function handleKeepManualChange(val) {
+    setKeepManual(val)
+    doGenerate(val)
   }
 
   async function handleClearTimetable() {
@@ -166,6 +678,38 @@ function TimetableGrid() {
   const days = config?.school_days || DEFAULT_DAYS
   const periodsPerDay = config?.periods_per_day || 8
 
+  // Compute dates for the current week keyed by day abbreviation
+  const weekDates = (() => {
+    const today = new Date()
+    const dow = today.getDay() // 0=Sun
+    const monday = new Date(today)
+    monday.setDate(today.getDate() - (dow === 0 ? 6 : dow - 1))
+    const abbrs = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+    const map = {}
+    abbrs.forEach((abbr, i) => {
+      const d = new Date(monday)
+      d.setDate(monday.getDate() + i)
+      map[abbr] = d.getDate()
+    })
+    return map
+  })()
+
+  // Full ISO dates for the current week keyed by day abbreviation (for leave lookup)
+  const weekISODates = (() => {
+    const today = new Date()
+    const dow = today.getDay()
+    const monday = new Date(today)
+    monday.setDate(today.getDate() - (dow === 0 ? 6 : dow - 1))
+    const abbrs = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+    const map = {}
+    abbrs.forEach((abbr, i) => {
+      const d = new Date(monday)
+      d.setDate(monday.getDate() + i)
+      map[abbr] = d.toISOString().slice(0, 10)
+    })
+    return map
+  })()
+
   if (loading) {
     return (
       <div className="flex items-center justify-center py-16">
@@ -177,6 +721,36 @@ function TimetableGrid() {
   return (
     <div className="space-y-4">
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
+
+      {/* Missing teacher warning modal */}
+      {missingTeachers && (
+        <MissingTeacherModal
+          subjects={missingTeachers}
+          onCancel={() => setMissingTeachers(null)}
+        />
+      )}
+
+      {/* Preview modal */}
+      {previewData && (
+        <PreviewModal
+          previewData={previewData}
+          classSubjects={classSubjects}
+          mainSubjects={config?.main_subjects || []}
+          days={days}
+          periodsPerDay={periodsPerDay}
+          breaks={breaks}
+          keepManual={keepManual}
+          onKeepManualChange={handleKeepManualChange}
+          onConfirm={handleConfirmPreview}
+          onRegenerate={() => doGenerate(keepManual)}
+          onCancel={() => setPreviewData(null)}
+          confirming={confirming}
+          generating={generating}
+          teacherAssignments={assignments}
+          allClassSlots={allClassSlots}
+          classId={selectedClassId}
+        />
+      )}
 
       {/* Controls */}
       <div className="flex items-center justify-between flex-wrap gap-3">
@@ -193,6 +767,17 @@ function TimetableGrid() {
           </select>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => { setEditMode(m => !m); setActiveCell(null) }}
+            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border transition-colors ${
+              editMode
+                ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+            }`}
+          >
+            <Pencil className="w-4 h-4" />
+            {editMode ? 'Editing — Click to Exit' : 'Edit Timetable'}
+          </button>
           <button
             onClick={handleAutoGenerate}
             disabled={generating || !selectedClassId}
@@ -229,7 +814,8 @@ function TimetableGrid() {
                 </th>
                 {days.map(day => (
                   <th key={day} className="px-4 py-3 text-center font-medium text-gray-500 border-b border-r border-gray-200 last:border-r-0">
-                    {day}
+                    <div>{day}</div>
+                    <div className="text-xs font-normal text-gray-400">{weekDates[day]}</div>
                   </th>
                 ))}
               </tr>
@@ -247,7 +833,7 @@ function TimetableGrid() {
                         colSpan={days.length + 1}
                         className="px-4 py-2 text-center text-xs font-medium text-gray-500 border-b border-gray-200"
                       >
-                        {breakInfo.label || 'Break'} ({breakInfo.duration} min)
+                        {breakInfo.label || 'Break'} ({breakInfo.duration_minutes} min)
                       </td>
                     </tr>
                   )
@@ -267,47 +853,117 @@ function TimetableGrid() {
                           key={`${day}-${period}`}
                           className="px-2 py-2 border-b border-r border-gray-200 last:border-r-0 relative"
                         >
-                          {isActive ? (
-                            <div className="absolute inset-0 z-10 bg-white border-2 border-blue-500 rounded shadow-lg p-1 overflow-auto max-h-48">
+                          {isActive && editMode ? (
+                            <div className="absolute inset-0 z-10 bg-white border-2 border-blue-500 rounded shadow-lg p-1 overflow-auto max-h-56">
                               <div className="flex items-center justify-between mb-1 px-1">
                                 <span className="text-xs font-medium text-gray-500">Select Subject</span>
-                                <button onClick={() => setActiveCell(null)}>
+                                <button onClick={() => { setActiveCell(null); setLiveValidationError(null) }}>
                                   <X className="w-3 h-3 text-gray-400" />
                                 </button>
                               </div>
+                              {liveValidationError?.day === day && liveValidationError?.period === period && (
+                                <div className="mx-1 mb-1 px-2 py-1 text-[10px] text-red-600 bg-red-50 rounded border border-red-200 flex items-start gap-1">
+                                  <AlertCircle className="w-3 h-3 shrink-0 mt-0.5" />
+                                  {liveValidationError.message}
+                                </div>
+                              )}
                               {classSubjects.length === 0 ? (
                                 <p className="text-xs text-gray-400 px-1">No subjects configured</p>
                               ) : (
                                 <div className="space-y-0.5">
-                                  {classSubjects.map(cs => (
-                                    <button
-                                      key={cs.id}
-                                      onClick={() => handleSelectSubject(day, period, cs.subject)}
-                                      className="w-full text-left px-2 py-1.5 text-xs rounded hover:bg-blue-50 hover:text-blue-700 transition-colors"
-                                    >
-                                      {cs.subject}
-                                    </button>
-                                  ))}
+                                  {classSubjects.map(cs => {
+                                    const blockErr = validateLiveEdit(day, period, cs.subject)
+                                    const isCurrent = slot?.subject === cs.subject
+                                    return (
+                                      <button
+                                        key={cs.id}
+                                        onClick={() => !blockErr && handleSelectSubject(day, period, cs.subject)}
+                                        title={blockErr || undefined}
+                                        className={`w-full text-left px-2 py-1.5 text-xs rounded flex items-center justify-between gap-1 transition-colors ${
+                                          isCurrent
+                                            ? 'bg-blue-50 text-blue-700 font-medium'
+                                            : blockErr
+                                            ? 'text-gray-300 cursor-not-allowed'
+                                            : 'hover:bg-blue-50 hover:text-blue-700 text-gray-700'
+                                        }`}
+                                      >
+                                        <span>{cs.subject}</span>
+                                        {blockErr && <span className="text-[9px] text-gray-300 shrink-0">max</span>}
+                                      </button>
+                                    )
+                                  })}
+                                  {slot && (
+                                    <>
+                                      <div className="border-t border-gray-100 my-1" />
+                                      <button
+                                        onClick={() => { setLiveValidationError(null); handleClearSlot(day, period) }}
+                                        className="w-full text-left px-2 py-1.5 text-xs rounded text-red-500 hover:bg-red-50 transition-colors"
+                                      >
+                                        Clear slot
+                                      </button>
+                                    </>
+                                  )}
                                 </div>
                               )}
                             </div>
                           ) : null}
 
-                          <button
-                            onClick={() => setActiveCell({ day, period })}
-                            className="w-full min-h-[3rem] text-center rounded hover:bg-blue-50 transition-colors p-1"
-                          >
-                            {slot ? (
-                              <div>
-                                <div className="text-xs font-medium text-gray-900">{slot.subject}</div>
-                                {slot.teachers?.name && (
-                                  <div className="text-[10px] text-gray-500 mt-0.5">{slot.teachers.name}</div>
+                          {(() => {
+                            const coverage = coverageMap[`${day}-${period}`]
+                            const isConflict = unsolvedConflictSet.has(`${day}-${period}`)
+                            const isPopupOpen = coveragePopup?.id === coverage?.id
+                            return (
+                              <div className="relative">
+                                <button
+                                  onClick={() => {
+                                    if (coverage) { setCoveragePopup(isPopupOpen ? null : coverage); return }
+                                    if (editMode) setActiveCell({ day, period })
+                                  }}
+                                  className={`w-full min-h-[3rem] text-center rounded transition-colors p-1 ${
+                                    isConflict
+                                      ? 'bg-red-50 hover:bg-red-100 cursor-pointer'
+                                      : coverage
+                                      ? 'bg-amber-50 hover:bg-amber-100 cursor-pointer'
+                                      : editMode
+                                      ? 'hover:bg-blue-50 cursor-pointer'
+                                      : 'cursor-default'
+                                  }`}
+                                >
+                                  {slot ? (
+                                    <div>
+                                      <div className="text-xs font-medium text-gray-900">{slot.subject}</div>
+                                      {slot.teachers?.name && (
+                                        <div className={`text-[10px] mt-0.5 ${isConflict ? 'text-red-500' : coverage ? 'text-amber-600' : 'text-gray-500'}`}>
+                                          {slot.teachers.name}
+                                          {coverage && <span className="ml-1">(sub)</span>}
+                                          {isConflict && <span className="ml-1 font-medium">⚠ No sub</span>}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <div className="text-[10px] text-gray-300">--</div>
+                                  )}
+                                </button>
+                                {isPopupOpen && coverage && (
+                                  <div className="absolute z-20 top-full left-1/2 -translate-x-1/2 mt-1 w-56 bg-white border border-amber-200 rounded-lg shadow-lg p-3 text-left">
+                                    <div className="flex items-center justify-between mb-2">
+                                      <span className="text-xs font-semibold text-amber-700 uppercase tracking-wide">Substitution</span>
+                                      <button onClick={() => setCoveragePopup(null)} className="text-gray-400 hover:text-gray-600"><X className="w-3 h-3" /></button>
+                                    </div>
+                                    <p className="text-xs text-gray-700">
+                                      <span className="font-medium">{coverage.substitute_teacher?.name}</span> is covering for{' '}
+                                      <span className="font-medium">{coverage.original_teacher?.name}</span>, who is on{' '}
+                                      <span className="font-medium">
+                                        {coverage.leave_records?.duration === 'full_day' ? 'full day' :
+                                         coverage.leave_records?.duration === 'first_half' ? 'first half' : 'second half'}
+                                      </span>{' '}
+                                      <span className="capitalize">{coverage.leave_records?.leave_type}</span> leave.
+                                    </p>
+                                  </div>
                                 )}
                               </div>
-                            ) : (
-                              <div className="text-[10px] text-gray-300">--</div>
-                            )}
-                          </button>
+                            )
+                          })()}
                         </td>
                       )
                     })}
@@ -324,7 +980,7 @@ function TimetableGrid() {
                           colSpan={days.length + 1}
                           className="px-4 py-2 text-center text-xs font-medium text-gray-500"
                         >
-                          {lastBreak.label || 'Break'} ({lastBreak.duration} min)
+                          {lastBreak.label || 'Break'} ({lastBreak.duration_minutes} min)
                         </td>
                       </tr>
                     )
@@ -439,8 +1095,10 @@ function ClassesManager() {
           <label className="block text-sm font-medium text-gray-700 mb-1">Sort Order</label>
           <input
             type="number"
-            value={sortOrder}
-            onChange={(e) => setSortOrder(parseInt(e.target.value) || 0)}
+            value={sortOrder === 0 ? '' : sortOrder}
+            min="0"
+            onChange={(e) => setSortOrder(e.target.value === '' ? 0 : parseInt(e.target.value, 10))}
+            placeholder="0"
             className="w-24 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
           />
         </div>
@@ -489,8 +1147,10 @@ function ClassesManager() {
                       <td className="px-6 py-3">
                         <input
                           type="number"
-                          value={editSortOrder}
-                          onChange={(e) => setEditSortOrder(parseInt(e.target.value) || 0)}
+                          value={editSortOrder === 0 ? '' : editSortOrder}
+                          min="0"
+                          onChange={(e) => setEditSortOrder(e.target.value === '' ? 0 : parseInt(e.target.value, 10))}
+                          placeholder="0"
                           className="w-20 px-2 py-1 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
                         />
                       </td>
@@ -557,6 +1217,7 @@ function SubjectSetup() {
   const [editSubject, setEditSubject] = useState('')
   const [editPeriods, setEditPeriods] = useState(1)
   const [toast, setToast] = useState(null)
+  const [allSubjects, setAllSubjects] = useState(FALLBACK_SUBJECTS)
 
   useEffect(() => {
     fetchInitial()
@@ -576,6 +1237,7 @@ function SubjectSetup() {
         supabase.from('classes').select('*').order('sort_order'),
       ])
       setConfig(configRes.data)
+      if (configRes.data?.all_subjects?.length) setAllSubjects(configRes.data.all_subjects)
       setClasses(classesRes.data || [])
       if (classesRes.data?.length > 0) {
         setSelectedClassId(classesRes.data[0].id)
@@ -710,7 +1372,7 @@ function SubjectSetup() {
                 required
               >
                 <option value="">Select subject...</option>
-                {PREDEFINED_SUBJECTS.map(s => (
+                {allSubjects.map(s => (
                   <option key={s} value={s}>{s}</option>
                 ))}
                 <option value="__custom__">-- Custom Subject --</option>
@@ -735,7 +1397,8 @@ function SubjectSetup() {
                 type="number"
                 min={1}
                 value={periodsPerWeek}
-                onChange={(e) => setPeriodsPerWeek(parseInt(e.target.value) || 1)}
+                onChange={(e) => setPeriodsPerWeek(e.target.value === '' ? 1 : Math.max(1, parseInt(e.target.value, 10) || 1))}
+                onFocus={(e) => e.target.select()}
                 className="w-24 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
               />
             </div>
@@ -792,7 +1455,9 @@ function SubjectSetup() {
                               type="number"
                               min={1}
                               value={editPeriods}
-                              onChange={(e) => setEditPeriods(parseInt(e.target.value) || 1)}
+                              onChange={(e) => setEditPeriods(e.target.value)}
+                              onBlur={(e) => setEditPeriods(v => Math.max(1, parseInt(v, 10) || 1))}
+                              onFocus={(e) => e.target.select()}
                               className="w-20 px-2 py-1 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
                             />
                           </td>

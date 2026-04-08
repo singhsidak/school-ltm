@@ -75,6 +75,7 @@ export default function DashboardPage() {
   })
   const [leavesToday, setLeavesToday] = useState([])
   const [quotaAlerts, setQuotaAlerts] = useState([])
+  const [pendingCoverage, setPendingCoverage] = useState([])
 
   const today = new Date()
   const hour = today.getHours()
@@ -95,12 +96,18 @@ export default function DashboardPage() {
     try {
       const todayStr = new Date().toISOString().split('T')[0]
 
-      const [teachersRes, leavesTodayRes, classesRes, conflictsRes, balancesRes] = await Promise.all([
+      const [teachersRes, leavesTodayRes, classesRes, conflictsRes, balancesRes, coverageRes] = await Promise.all([
         supabase.from('teachers').select('id', { count: 'exact' }).eq('is_active', true),
         supabase.from('leave_records').select('*, teachers(name)').eq('date', todayStr),
         supabase.from('classes').select('id', { count: 'exact' }),
         supabase.from('timetable_conflicts').select('*'),
         supabase.from('teacher_leave_balance').select('*, teachers(name)'),
+        supabase.from('leave_coverage').select(`
+          *,
+          leave_records(date),
+          classes(name),
+          original_teacher:teachers!leave_coverage_original_teacher_id_fkey(name)
+        `).eq('status', 'pending'),
       ])
 
       setStats({
@@ -111,12 +118,20 @@ export default function DashboardPage() {
       })
 
       setLeavesToday(leavesTodayRes.data || [])
+      setPendingCoverage(coverageRes.data || [])
 
       // Find teachers nearing quota exhaustion (80%+ used)
-      const alerts = (balancesRes.data || []).filter((b) => {
-        if (!b.total_allowed || b.total_allowed === 0) return false
-        const used = b.used || 0
-        return used / b.total_allowed >= 0.8
+      // DB view fields: emergency_taken, earned_taken, emergency_leave_quota, earned_leave_quota
+      const alerts = []
+      ;(balancesRes.data || []).forEach((b) => {
+        if ((b.emergency_leave_quota || 0) > 0) {
+          const pct = (b.emergency_taken || 0) / b.emergency_leave_quota
+          if (pct >= 0.8) alerts.push({ ...b, _type: 'emergency' })
+        }
+        if ((b.earned_leave_quota || 0) > 0) {
+          const pct = (b.earned_taken || 0) / b.earned_leave_quota
+          if (pct >= 0.8) alerts.push({ ...b, _type: 'earned' })
+        }
       })
       setQuotaAlerts(alerts)
     } catch (err) {
@@ -245,7 +260,7 @@ export default function DashboardPage() {
             <span className="text-sm font-medium text-gray-700 group-hover:text-purple-700">Manage Teachers</span>
           </Link>
           <Link
-            to="/assignments"
+            to="/assignments?tab=conflicts"
             className="flex flex-col items-center gap-2 p-4 rounded-lg border border-gray-200 hover:border-amber-300 hover:bg-amber-50 transition-colors group"
           >
             <div className="w-10 h-10 rounded-lg bg-amber-100 text-amber-600 flex items-center justify-center group-hover:bg-amber-200 transition-colors">
@@ -255,6 +270,50 @@ export default function DashboardPage() {
           </Link>
         </div>
       </div>
+
+      {/* Alerts - Pending Leave Coverage */}
+      {pendingCoverage.length > 0 && (
+        <div className="bg-white rounded-xl border border-amber-200 overflow-hidden">
+          <div className="px-6 py-4 border-b border-amber-100 bg-amber-50 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-amber-500" />
+              <h2 className="text-lg font-semibold text-amber-800">Substitute Teachers Needed</h2>
+              <span className="px-2 py-0.5 text-xs font-bold bg-amber-500 text-white rounded-full">{pendingCoverage.length}</span>
+            </div>
+            <Link
+              to="/leave?tab=coverage"
+              className="text-sm font-medium text-amber-700 hover:text-amber-900 underline underline-offset-2"
+            >
+              Manage Coverage →
+            </Link>
+          </div>
+          <div className="divide-y divide-amber-50">
+            {pendingCoverage.slice(0, 5).map((cov) => (
+              <div key={cov.id} className="px-6 py-3 flex items-center justify-between">
+                <div>
+                  <p className="text-sm font-medium text-gray-900">
+                    {cov.original_teacher?.name} · <span className="text-gray-600">{cov.subject}</span>
+                  </p>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Class {cov.classes?.name} · Period {cov.period_number} · {cov.day} · {cov.leave_records?.date}
+                  </p>
+                </div>
+                <Link
+                  to="/leave?tab=coverage"
+                  className="flex-shrink-0 px-3 py-1.5 text-xs font-medium bg-amber-600 text-white rounded-lg hover:bg-amber-700 transition-colors"
+                >
+                  Assign Sub
+                </Link>
+              </div>
+            ))}
+            {pendingCoverage.length > 5 && (
+              <div className="px-6 py-3 text-sm text-amber-700">
+                +{pendingCoverage.length - 5} more — <Link to="/leave?tab=coverage" className="underline">view all</Link>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Alerts - Leave Quota Exhaustion */}
       {quotaAlerts.length > 0 && (
@@ -270,18 +329,18 @@ export default function DashboardPage() {
           </div>
           <div className="divide-y divide-red-100">
             {quotaAlerts.map((alert) => {
-              const used = alert.used || 0
-              const total = alert.total_allowed || 0
+              const used = alert._type === 'emergency' ? (alert.emergency_taken || 0) : (alert.earned_taken || 0)
+              const total = alert._type === 'emergency' ? (alert.emergency_leave_quota || 0) : (alert.earned_leave_quota || 0)
               const percentage = total > 0 ? Math.round((used / total) * 100) : 0
 
               return (
-                <div key={alert.id} className="px-6 py-3 flex items-center justify-between">
+                <div key={`${alert.teacher_id}_${alert._type}`} className="px-6 py-3 flex items-center justify-between">
                   <div>
                     <p className="text-sm font-medium text-gray-900">
-                      {alert.teachers?.name || 'Unknown Teacher'}
+                      {alert.teacher_name || 'Unknown Teacher'}
                     </p>
                     <p className="text-xs text-gray-500 capitalize">
-                      {alert.leave_type || 'General'} Leave
+                      {alert._type} Leave
                     </p>
                   </div>
                   <div className="text-right">
