@@ -96,6 +96,9 @@ export default function DashboardPage() {
     try {
       const todayStr = new Date().toISOString().split('T')[0]
 
+      // Ensure coverage records exist for all leave records before querying
+      await fetch(`${import.meta.env.VITE_API_URL}/api/leave-coverage/detect-all`, { method: 'POST' }).catch(() => {})
+
       const [teachersRes, leavesTodayRes, classesRes, conflictsRes, balancesRes, coverageRes] = await Promise.all([
         supabase.from('teachers').select('id', { count: 'exact' }).eq('is_active', true),
         supabase.from('leave_records').select('*, teachers(name)').eq('date', todayStr),

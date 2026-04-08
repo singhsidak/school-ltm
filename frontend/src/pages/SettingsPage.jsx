@@ -92,7 +92,7 @@ export default function SettingsPage() {
         setConfigId(c.id)
         setPeriodsPerDay(c.periods_per_day ?? 8)
         setPeriodDuration(c.period_duration_minutes ?? 40)
-        setSchoolDays(c.school_days ?? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'])
+        setSchoolDays(c.school_days?.length ? c.school_days : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'])
         setEmergencyLeaveQuota(c.emergency_leave_quota ?? 10)
         setEarnedLeaveQuota(c.earned_leave_quota ?? 5)
         setAcademicYear(c.academic_year ?? '')
@@ -112,6 +112,10 @@ export default function SettingsPage() {
     e.preventDefault()
     if (!configId) {
       setToast({ message: 'No configuration found to update', type: 'error' })
+      return
+    }
+    if (schoolDays.length === 0) {
+      setToast({ message: 'Select at least one school day', type: 'error' })
       return
     }
     setSaving(true)
@@ -250,7 +254,8 @@ export default function SettingsPage() {
                   min={1}
                   max={15}
                   value={periodsPerDay}
-                  onChange={(e) => setPeriodsPerDay(parseInt(e.target.value) || 8)}
+                  onChange={(e) => setPeriodsPerDay(e.target.value === '' ? '' : parseInt(e.target.value))}
+                  onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 1) setPeriodsPerDay(1) }}
                   className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-colors"
                 />
               </div>
@@ -261,7 +266,8 @@ export default function SettingsPage() {
                   min={10}
                   max={120}
                   value={periodDuration}
-                  onChange={(e) => setPeriodDuration(parseInt(e.target.value) || 40)}
+                  onChange={(e) => setPeriodDuration(e.target.value === '' ? '' : parseInt(e.target.value))}
+                  onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 10) setPeriodDuration(10) }}
                   className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-colors"
                 />
               </div>
@@ -299,6 +305,11 @@ export default function SettingsPage() {
                 )
               })}
             </div>
+            {schoolDays.length === 0 && (
+              <p className="mt-3 text-sm text-amber-600 bg-amber-50 border border-amber-200 rounded-lg px-4 py-2">
+                No days selected — timetable will default to Mon–Sat. Select at least one day to customise.
+              </p>
+            )}
           </div>
         </div>
 
@@ -316,7 +327,8 @@ export default function SettingsPage() {
                   type="number"
                   min={0}
                   value={emergencyLeaveQuota}
-                  onChange={(e) => setEmergencyLeaveQuota(parseInt(e.target.value) || 0)}
+                  onChange={(e) => setEmergencyLeaveQuota(e.target.value === '' ? '' : parseInt(e.target.value))}
+                  onBlur={(e) => { if (e.target.value === '' || isNaN(parseInt(e.target.value))) setEmergencyLeaveQuota(0) }}
                   className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-colors"
                 />
               </div>
@@ -326,7 +338,8 @@ export default function SettingsPage() {
                   type="number"
                   min={0}
                   value={earnedLeaveQuota}
-                  onChange={(e) => setEarnedLeaveQuota(parseInt(e.target.value) || 0)}
+                  onChange={(e) => setEarnedLeaveQuota(e.target.value === '' ? '' : parseInt(e.target.value))}
+                  onBlur={(e) => { if (e.target.value === '' || isNaN(parseInt(e.target.value))) setEarnedLeaveQuota(0) }}
                   className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-colors"
                 />
               </div>
@@ -383,7 +396,8 @@ export default function SettingsPage() {
                 min={1}
                 max={periodsPerDay}
                 value={breakForm.after_period}
-                onChange={(e) => setBreakForm({ ...breakForm, after_period: parseInt(e.target.value) || 1 })}
+                onChange={(e) => setBreakForm({ ...breakForm, after_period: e.target.value === '' ? '' : parseInt(e.target.value) })}
+                onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 1) setBreakForm(f => ({ ...f, after_period: 1 })) }}
                 className="w-28 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
               />
             </div>
@@ -394,7 +408,8 @@ export default function SettingsPage() {
                 min={5}
                 max={60}
                 value={breakForm.duration_minutes}
-                onChange={(e) => setBreakForm({ ...breakForm, duration_minutes: parseInt(e.target.value) || 15 })}
+                onChange={(e) => setBreakForm({ ...breakForm, duration_minutes: e.target.value === '' ? '' : parseInt(e.target.value) })}
+                onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 5) setBreakForm(f => ({ ...f, duration_minutes: 5 })) }}
                 className="w-28 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
               />
             </div>
@@ -455,7 +470,8 @@ export default function SettingsPage() {
                               min={1}
                               max={periodsPerDay}
                               value={editBreakForm.after_period}
-                              onChange={(e) => setEditBreakForm({ ...editBreakForm, after_period: parseInt(e.target.value) || 1 })}
+                              onChange={(e) => setEditBreakForm({ ...editBreakForm, after_period: e.target.value === '' ? '' : parseInt(e.target.value) })}
+                              onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 1) setEditBreakForm(f => ({ ...f, after_period: 1 })) }}
                               className="w-20 px-2 py-1 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
                             />
                           </td>
@@ -465,7 +481,8 @@ export default function SettingsPage() {
                               min={5}
                               max={60}
                               value={editBreakForm.duration_minutes}
-                              onChange={(e) => setEditBreakForm({ ...editBreakForm, duration_minutes: parseInt(e.target.value) || 15 })}
+                              onChange={(e) => setEditBreakForm({ ...editBreakForm, duration_minutes: e.target.value === '' ? '' : parseInt(e.target.value) })}
+                              onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 5) setEditBreakForm(f => ({ ...f, duration_minutes: 5 })) }}
                               className="w-20 px-2 py-1 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
                             />
                           </td>

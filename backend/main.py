@@ -13,7 +13,7 @@ app = FastAPI(title="School Management API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=["http://localhost:5173", "http://localhost:3000", "https://schoolltmfrontend.vercel.app"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -554,7 +554,7 @@ async def get_conflicts():
 # ---- Leave Coverage ----
 
 # Day-of-week mapping (Python weekday: Mon=0 .. Sun=6) to full day names (as stored in timetable_slots)
-DOW_MAP = {0: "Monday", 1: "Tuesday", 2: "Wednesday", 3: "Thursday", 4: "Friday", 5: "Saturday", 6: "Sunday"}
+DOW_MAP = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
 
 class CoverageResolveRequest(BaseModel):
     coverage_id: str
@@ -613,30 +613,62 @@ async def detect_leave_coverage(leave_record_id: str):
     return {"detected": len(slots), "created": len(created)}
 
 
+@app.post("/api/leave-coverage/reset-and-detect")
+async def reset_and_detect_all():
+    """Delete all existing coverage records and re-detect from scratch."""
+    from datetime import datetime
+    # Delete all existing coverage records
+    supabase.table("leave_coverage").delete().neq("id", "00000000-0000-0000-0000-000000000000").execute()
+    # Re-run full detection
+    leaves_res = supabase.table("leave_records").select("*").execute()
+    leaves = leaves_res.data or []
+    total_created = 0
+    for lv in leaves:
+        lid = lv["id"]
+        teacher_id = lv["teacher_id"]
+        leave_date = datetime.strptime(lv["date"], "%Y-%m-%d").date()
+        day_abbr = DOW_MAP[leave_date.weekday()]
+        slots_res = supabase.table("timetable_slots").select("*").eq("teacher_id", teacher_id).eq("day", day_abbr).execute()
+        for slot in (slots_res.data or []):
+            rec = {
+                "leave_record_id": lid,
+                "timetable_slot_id": slot["id"],
+                "class_id": slot["class_id"],
+                "day": day_abbr,
+                "period_number": slot["period_number"],
+                "subject": slot["subject"],
+                "original_teacher_id": teacher_id,
+                "substitute_teacher_id": None,
+                "status": "pending",
+            }
+            res = supabase.table("leave_coverage").insert(rec).execute()
+            total_created += len(res.data or [])
+    return {"created": total_created}
+
+
 @app.post("/api/leave-coverage/detect-all")
 async def detect_all_leave_coverage():
     """Re-run conflict detection for every leave record that has no coverage entries yet."""
     from datetime import datetime
 
-    leaves_res = supabase.table("leave_records").select("id").execute()
+    leaves_res = supabase.table("leave_records").select("*").execute()
     leaves = leaves_res.data or []
     total_created = 0
-    for leave in leaves:
-        lid = leave["id"]
-        # Check if this leave already has coverage entries
-        existing = supabase.table("leave_coverage").select("id").eq("leave_record_id", lid).execute()
-        if existing.data:
-            continue
-        # Re-use the single-leave detect logic inline
-        leave_res = supabase.table("leave_records").select("*").eq("id", lid).single().execute()
-        lv = leave_res.data
-        if not lv:
-            continue
+    for lv in leaves:
+        lid = lv["id"]
         teacher_id = lv["teacher_id"]
         leave_date = datetime.strptime(lv["date"], "%Y-%m-%d").date()
         day_abbr = DOW_MAP[leave_date.weekday()]
         slots_res = supabase.table("timetable_slots").select("*, classes(name)").eq("teacher_id", teacher_id).eq("day", day_abbr).execute()
         for slot in (slots_res.data or []):
+            # Check per-slot — don't skip entire leave if some slots already have coverage
+            existing = supabase.table("leave_coverage") \
+                .select("id") \
+                .eq("leave_record_id", lid) \
+                .eq("timetable_slot_id", slot["id"]) \
+                .execute()
+            if existing.data:
+                continue
             rec = {
                 "leave_record_id": lid,
                 "timetable_slot_id": slot["id"],
