@@ -5,10 +5,10 @@ SELECT
   t.name AS teacher_name,
   sc.emergency_leave_quota,
   sc.earned_leave_quota,
-  COALESCE(SUM(CASE WHEN lr.leave_type = 'emergency' THEN 1 ELSE 0 END), 0) AS emergency_taken,
-  COALESCE(SUM(CASE WHEN lr.leave_type = 'earned' THEN 1 ELSE 0 END), 0) AS earned_taken,
-  sc.emergency_leave_quota - COALESCE(SUM(CASE WHEN lr.leave_type = 'emergency' THEN 1 ELSE 0 END), 0) AS emergency_remaining,
-  sc.earned_leave_quota - COALESCE(SUM(CASE WHEN lr.leave_type = 'earned' THEN 1 ELSE 0 END), 0) AS earned_remaining
+  COALESCE(SUM(CASE WHEN lr.leave_type = 'emergency' THEN CASE WHEN lr.duration = 'full_day' THEN 1.0 ELSE 0.5 END ELSE 0 END), 0) AS emergency_taken,
+  COALESCE(SUM(CASE WHEN lr.leave_type = 'earned' THEN CASE WHEN lr.duration = 'full_day' THEN 1.0 ELSE 0.5 END ELSE 0 END), 0) AS earned_taken,
+  sc.emergency_leave_quota - COALESCE(SUM(CASE WHEN lr.leave_type = 'emergency' THEN CASE WHEN lr.duration = 'full_day' THEN 1.0 ELSE 0.5 END ELSE 0 END), 0) AS emergency_remaining,
+  sc.earned_leave_quota - COALESCE(SUM(CASE WHEN lr.leave_type = 'earned' THEN CASE WHEN lr.duration = 'full_day' THEN 1.0 ELSE 0.5 END ELSE 0 END), 0) AS earned_remaining
 FROM teachers t
 CROSS JOIN school_config sc
 LEFT JOIN leave_records lr ON lr.teacher_id = t.id

@@ -84,6 +84,28 @@ class BreakCreate(BaseModel):
     duration_minutes: int
     label: str = "Break"
 
+class TimetableSlotInput(BaseModel):
+    class_id: str
+    day: str
+    period_number: int
+    subject: str
+    teacher_id: Optional[str] = None
+
+class GenerateRequest(BaseModel):
+    keep_existing: bool = False
+    existing_slots: Optional[List[TimetableSlotInput]] = None
+
+class ConfirmRequest(BaseModel):
+    slots: List[TimetableSlotInput]
+
+# Subject categories for time-of-day preferences
+HEAVY_SUBJECTS = {
+    "Math", "Maths", "Mathematics", "Science", "English", "Chemistry", "Physics",
+    "Biology", "History", "Geography", "Social Science", "Social Studies",
+    "Computer Science", "Computer", "Hindi"
+}
+LIGHT_SUBJECTS = {"Art", "Music", "PE", "Sanskrit", "Moral Science"}
+
 # ---- Teachers ----
 
 @app.get("/api/teachers")
@@ -305,14 +327,13 @@ async def clear_timetable(class_id: str):
 # ---- Auto-Generate Timetable ----
 
 @app.post("/api/timetable/generate/{class_id}")
-async def generate_timetable(class_id: str):
+async def generate_timetable(class_id: str, body: GenerateRequest = None):
+    if body is None:
+        body = GenerateRequest()
+
     # Get school config
     config_res = supabase.table("school_config").select("*").limit(1).single().execute()
     config = config_res.data
-
-    # Get breaks
-    breaks_res = supabase.table("breaks").select("*").execute()
-    break_periods = {b["after_period"] for b in breaks_res.data}
 
     # Get class subjects
     subjects_res = supabase.table("class_subjects").select("*").eq("class_id", class_id).execute()
@@ -322,11 +343,23 @@ async def generate_timetable(class_id: str):
         raise HTTPException(status_code=400, detail="No subjects configured for this class")
 
     # Get teaching assignments for this class
-    assignments_res = supabase.table("teaching_assignments").select("*, teachers(name)").eq("class_id", class_id).execute()
+    assignments_res = supabase.table("teaching_assignments").select("*").eq("class_id", class_id).execute()
     subject_teacher_map = {a["subject"]: a["teacher_id"] for a in assignments_res.data}
 
-    # Get all existing timetable slots for assigned teachers (to avoid conflicts)
-    teacher_ids = list(subject_teacher_map.values())
+    # Improvement 7: warn about subjects with no teacher assigned
+    warnings = []
+    for s in subjects:
+        if s["subject"] not in subject_teacher_map:
+            warnings.append(f"'{s['subject']}' has no teacher assigned — slot will be created without a teacher")
+
+    # Fetch teacher max_periods_per_day limits (improvement 1)
+    teacher_ids = [tid for tid in subject_teacher_map.values() if tid]
+    teacher_max_ppd = {}
+    if teacher_ids:
+        teachers_res = supabase.table("teachers").select("id, max_periods_per_day").in_("id", teacher_ids).execute()
+        teacher_max_ppd = {t["id"]: t["max_periods_per_day"] for t in teachers_res.data}
+
+    # Get busy slots for each teacher in OTHER classes (to avoid conflicts)
     teacher_busy = {}
     if teacher_ids:
         for tid in teacher_ids:
@@ -335,120 +368,181 @@ async def generate_timetable(class_id: str):
 
     school_days = config["school_days"]
     periods_per_day = config["periods_per_day"]
+    half = periods_per_day // 2
+    main_subjects = set(config.get("main_subjects") or [
+        "English", "Hindi", "Math", "Science", "Computer",
+        "Chemistry", "Biology", "Physics", "Social Studies"
+    ])
 
-    # Build subject pool
-    subject_pool = []
-    for s in subjects:
-        subject_pool.extend([s["subject"]] * s["periods_per_week"])
+    # Build all available slots per day (sorted ascending)
+    all_slots_per_day = {day: list(range(1, periods_per_day + 1)) for day in school_days}
 
-    # Available slots (excluding break periods - but breaks are AFTER period, so all period numbers are valid)
-    available_slots = []
-    for day in school_days:
-        for period in range(1, periods_per_day + 1):
-            available_slots.append((day, period))
-
-    if len(subject_pool) > len(available_slots):
-        raise HTTPException(status_code=400, detail="Too many subject periods for available slots")
-
-    # Shuffle and distribute with soft constraints
-    random.shuffle(available_slots)
-    slots_to_insert = []
-
-    # Group subjects by name for even distribution
-    subject_periods = {}
-    for s in subjects:
-        subject_periods[s["subject"]] = s["periods_per_week"]
-
-    # Try to distribute evenly across days
-    day_slots = {day: [] for day in school_days}
-    for day, period in available_slots:
-        day_slots[day].append(period)
-    for day in day_slots:
-        day_slots[day].sort()
-
-    assigned = []
-    remaining_subjects = list(subject_pool)
-    random.shuffle(remaining_subjects)
-
-    # Round-robin across days
-    day_index = 0
-    day_list = list(school_days)
-    day_period_index = {day: 0 for day in school_days}
+    # If keep_existing: mark those slots as already used and track teacher load from them
     used_slots = set()
+    slots_to_insert = []
+    # track counts for constraints
+    teacher_day_count = {}   # teacher_id -> {day -> count}  (improvement 1 & 3)
+    subject_day_count = {}   # subject -> {day -> count}     (improvement 2)
+    assigned = []            # list of (day, period, subject) for consecutive-check
 
-    for subj in remaining_subjects:
-        placed = False
-        attempts = 0
-        start_day = day_index
+    if body.keep_existing and body.existing_slots:
+        for es in body.existing_slots:
+            key = (es.day, es.period_number)
+            used_slots.add(key)
+            assigned.append((es.day, es.period_number, es.subject))
+            if es.teacher_id:
+                teacher_day_count.setdefault(es.teacher_id, {})
+                teacher_day_count[es.teacher_id][es.day] = teacher_day_count[es.teacher_id].get(es.day, 0) + 1
+            subject_day_count.setdefault(es.subject, {})
+            subject_day_count[es.subject][es.day] = subject_day_count[es.subject].get(es.day, 0) + 1
 
-        while attempts < len(day_list) * periods_per_day:
-            current_day = day_list[day_index % len(day_list)]
-            slots_for_day = day_slots[current_day]
+    day_list = list(school_days)
+    early_periods = list(range(1, half + 1))
+    late_periods = list(range(half + 1, periods_per_day + 1))
+    all_periods = list(range(1, periods_per_day + 1))
 
-            for pi, period in enumerate(slots_for_day):
-                slot_key = (current_day, period)
-                if slot_key in used_slots:
-                    continue
+    # ── Step 1: Pre-assign each subject instance to a day (round-robin) ──────
+    # This ensures subjects are spread across the week before period-placement.
+    # For each subject, distribute its N periods across N different days evenly.
+    # Result: day_assignments = list of (subject, day) pairs to place.
 
-                # Check teacher availability
-                teacher_id = subject_teacher_map.get(subj)
-                if teacher_id and slot_key in teacher_busy.get(teacher_id, set()):
-                    continue
+    day_assignments = []  # [(subj, day), ...]
 
-                # Soft constraint: avoid same subject in consecutive periods
-                prev_slot = (current_day, period - 1)
-                prev_assigned = next((s for s in assigned if s[0] == current_day and s[1] == period - 1), None)
-                if prev_assigned and prev_assigned[2] == subj and attempts < len(day_list):
-                    day_index = (day_index + 1) % len(day_list)
-                    attempts += 1
-                    continue
+    for s in subjects:
+        subj = s["subject"]
+        needed = s["periods_per_week"]
+        max_per_day = 2 if subj in main_subjects else 1
 
-                used_slots.add(slot_key)
-                assigned.append((current_day, period, subj))
-                slots_to_insert.append({
-                    "class_id": class_id,
-                    "day": current_day,
-                    "period_number": period,
-                    "subject": subj,
-                    "teacher_id": teacher_id
-                })
-                placed = True
+        # Build candidate days sorted by fewest existing assignments for this subject
+        # Spread periods: cycle through days evenly
+        remaining = needed
+        # count how many times we can assign per day
+        day_slots = {d: 0 for d in day_list}
+
+        # Distribute round-robin across days
+        # Shuffle day order for variety
+        shuffled_days = day_list[:]
+        random.shuffle(shuffled_days)
+        # First pass: respect max_per_day limit
+        # If periods_per_week > len(days) * max_per_day (shouldn't happen with valid config),
+        # we'll still try to place as many as possible without exceeding max_per_day.
+        assigned_days = []
+        for _ in range(max_per_day):
+            for d in shuffled_days:
+                if remaining == 0:
+                    break
+                if day_slots[d] < max_per_day:
+                    assigned_days.append(d)
+                    day_slots[d] += 1
+                    remaining -= 1
+            if remaining == 0:
                 break
 
-            if placed:
-                day_index = (day_index + 1) % len(day_list)
-                break
-            day_index = (day_index + 1) % len(day_list)
-            attempts += 1
+        # If still unplaced (edge case: more periods than days*max_per_day),
+        # allow extra periods on least-loaded days without hard cap
+        if remaining > 0:
+            for d in sorted(shuffled_days, key=lambda x: day_slots[x]):
+                if remaining == 0:
+                    break
+                assigned_days.append(d)
+                day_slots[d] += 1
+                remaining -= 1
 
+        for d in assigned_days:
+            day_assignments.append((subj, d))
+
+    # Shuffle to interleave subjects (avoid placing all of one subject first)
+    # But keep heavy subjects before light for period-time preference
+    heavy_pairs = [(s, d) for s, d in day_assignments if s in HEAVY_SUBJECTS]
+    light_pairs = [(s, d) for s, d in day_assignments if s in LIGHT_SUBJECTS]
+    other_pairs = [(s, d) for s, d in day_assignments if s not in HEAVY_SUBJECTS and s not in LIGHT_SUBJECTS]
+    random.shuffle(heavy_pairs)
+    random.shuffle(other_pairs)
+    random.shuffle(light_pairs)
+    ordered_pairs = heavy_pairs + other_pairs + light_pairs
+
+    # ── Step 2: Place each (subject, day) into a period slot ─────────────────
+    skipped = []
+
+    def place_on_day(subj, day, preferred_periods):
+        """Try to place subject on a specific day in one of the preferred periods."""
+        teacher_id = subject_teacher_map.get(subj)
+
+        for period in preferred_periods:
+            slot_key = (day, period)
+            if slot_key in used_slots:
+                continue
+
+            # Respect teacher max_periods_per_day
+            if teacher_id:
+                day_count = teacher_day_count.get(teacher_id, {}).get(day, 0)
+                if day_count >= teacher_max_ppd.get(teacher_id, 999):
+                    continue
+                if slot_key in teacher_busy.get(teacher_id, set()):
+                    continue
+
+            # Avoid same subject in consecutive period
+            prev = next((a for a in assigned if a[0] == day and a[1] == period - 1), None)
+            if prev and prev[2] == subj:
+                continue
+
+            # Place it
+            used_slots.add(slot_key)
+            assigned.append((day, period, subj))
+            slots_to_insert.append({
+                "class_id": class_id,
+                "day": day,
+                "period_number": period,
+                "subject": subj,
+                "teacher_id": teacher_id,
+            })
+            if teacher_id:
+                teacher_day_count.setdefault(teacher_id, {})
+                teacher_day_count[teacher_id][day] = teacher_day_count[teacher_id].get(day, 0) + 1
+            subject_day_count.setdefault(subj, {})
+            subject_day_count[subj][day] = subject_day_count[subj].get(day, 0) + 1
+            return True
+        return False
+
+    for subj, day in ordered_pairs:
+        # Pick period range by subject category
+        if subj in HEAVY_SUBJECTS:
+            placed = place_on_day(subj, day, early_periods) or place_on_day(subj, day, late_periods)
+        elif subj in LIGHT_SUBJECTS:
+            placed = place_on_day(subj, day, late_periods) or place_on_day(subj, day, early_periods)
+        else:
+            placed = place_on_day(subj, day, all_periods)
+
+        # If that day is fully blocked for this subject (teacher conflict etc.),
+        # fall back to any other day that still has room
         if not placed:
-            # Fallback: place in any available slot
-            for day in school_days:
-                for period in day_slots[day]:
-                    if (day, period) not in used_slots:
-                        used_slots.add((day, period))
-                        teacher_id = subject_teacher_map.get(subj)
-                        slots_to_insert.append({
-                            "class_id": class_id,
-                            "day": day,
-                            "period_number": period,
-                            "subject": subj,
-                            "teacher_id": teacher_id
-                        })
-                        placed = True
-                        break
-                if placed:
+            for alt_day in sorted(day_list, key=lambda d: len([a for a in assigned if a[0] == d])):
+                if alt_day == day:
+                    continue
+                max_per_day = 2 if subj in main_subjects else 1
+                if subject_day_count.get(subj, {}).get(alt_day, 0) >= max_per_day:
+                    continue
+                if place_on_day(subj, alt_day, all_periods):
+                    placed = True
                     break
 
-    # Clear existing timetable for this class
+    return {
+        "slots": slots_to_insert,
+        "skipped": skipped,
+        "warnings": warnings,
+    }
+
+
+@app.post("/api/timetable/confirm/{class_id}")
+async def confirm_timetable(class_id: str, body: ConfirmRequest):
+    # Delete only auto-generated slots (all current slots) if not keeping existing,
+    # or delete everything and re-insert all (existing + new) passed in body
     supabase.table("timetable_slots").delete().eq("class_id", class_id).execute()
-
-    # Insert new timetable
-    if slots_to_insert:
-        res = supabase.table("timetable_slots").insert(slots_to_insert).execute()
-        return {"message": f"Generated {len(slots_to_insert)} slots", "data": res.data}
-
-    return {"message": "No slots generated", "data": []}
+    if body.slots:
+        supabase.table("timetable_slots").insert(
+            [s.model_dump() for s in body.slots]
+        ).execute()
+    return {"message": f"Saved {len(body.slots)} slots"}
 
 # ---- Conflicts ----
 
@@ -456,6 +550,260 @@ async def generate_timetable(class_id: str):
 async def get_conflicts():
     res = supabase.table("timetable_conflicts").select("*").execute()
     return res.data
+
+# ---- Leave Coverage ----
+
+# Day-of-week mapping (Python weekday: Mon=0 .. Sun=6) to full day names (as stored in timetable_slots)
+DOW_MAP = {0: "Monday", 1: "Tuesday", 2: "Wednesday", 3: "Thursday", 4: "Friday", 5: "Saturday", 6: "Sunday"}
+
+class CoverageResolveRequest(BaseModel):
+    coverage_id: str
+    substitute_teacher_id: str
+
+class CoverageIgnoreRequest(BaseModel):
+    coverage_id: str
+
+@app.post("/api/leave-coverage/detect/{leave_record_id}")
+async def detect_leave_coverage(leave_record_id: str):
+    """
+    Given a leave record, find all timetable slots the teacher has on that day-of-week
+    and create pending coverage records for each unresolved slot.
+    """
+    from datetime import date as dt_date, datetime
+
+    # Fetch the leave record
+    leave_res = supabase.table("leave_records").select("*").eq("id", leave_record_id).single().execute()
+    leave = leave_res.data
+    if not leave:
+        raise HTTPException(status_code=404, detail="Leave record not found")
+
+    teacher_id = leave["teacher_id"]
+    leave_date = datetime.strptime(leave["date"], "%Y-%m-%d").date()
+    day_abbr = DOW_MAP[leave_date.weekday()]  # e.g. "Mon"
+
+    # Find timetable slots for this teacher on this day-of-week
+    slots_res = supabase.table("timetable_slots").select("*, classes(name)").eq("teacher_id", teacher_id).eq("day", day_abbr).execute()
+    slots = slots_res.data or []
+
+    # For each slot, upsert a coverage record (ignore duplicates)
+    created = []
+    for slot in slots:
+        # Check if already exists
+        existing = supabase.table("leave_coverage") \
+            .select("id") \
+            .eq("leave_record_id", leave_record_id) \
+            .eq("timetable_slot_id", slot["id"]) \
+            .execute()
+        if existing.data:
+            continue
+        rec = {
+            "leave_record_id": leave_record_id,
+            "timetable_slot_id": slot["id"],
+            "class_id": slot["class_id"],
+            "day": day_abbr,
+            "period_number": slot["period_number"],
+            "subject": slot["subject"],
+            "original_teacher_id": teacher_id,
+            "substitute_teacher_id": None,
+            "status": "pending",
+        }
+        res = supabase.table("leave_coverage").insert(rec).execute()
+        created.extend(res.data or [])
+
+    return {"detected": len(slots), "created": len(created)}
+
+
+@app.post("/api/leave-coverage/detect-all")
+async def detect_all_leave_coverage():
+    """Re-run conflict detection for every leave record that has no coverage entries yet."""
+    from datetime import datetime
+
+    leaves_res = supabase.table("leave_records").select("id").execute()
+    leaves = leaves_res.data or []
+    total_created = 0
+    for leave in leaves:
+        lid = leave["id"]
+        # Check if this leave already has coverage entries
+        existing = supabase.table("leave_coverage").select("id").eq("leave_record_id", lid).execute()
+        if existing.data:
+            continue
+        # Re-use the single-leave detect logic inline
+        leave_res = supabase.table("leave_records").select("*").eq("id", lid).single().execute()
+        lv = leave_res.data
+        if not lv:
+            continue
+        teacher_id = lv["teacher_id"]
+        leave_date = datetime.strptime(lv["date"], "%Y-%m-%d").date()
+        day_abbr = DOW_MAP[leave_date.weekday()]
+        slots_res = supabase.table("timetable_slots").select("*, classes(name)").eq("teacher_id", teacher_id).eq("day", day_abbr).execute()
+        for slot in (slots_res.data or []):
+            rec = {
+                "leave_record_id": lid,
+                "timetable_slot_id": slot["id"],
+                "class_id": slot["class_id"],
+                "day": day_abbr,
+                "period_number": slot["period_number"],
+                "subject": slot["subject"],
+                "original_teacher_id": teacher_id,
+                "substitute_teacher_id": None,
+                "status": "pending",
+            }
+            res = supabase.table("leave_coverage").insert(rec).execute()
+            total_created += len(res.data or [])
+    return {"created": total_created}
+
+
+@app.get("/api/leave-coverage")
+async def get_all_coverage():
+    """Return all coverage records with related info."""
+    res = supabase.table("leave_coverage").select(
+        "*, leave_records(date, duration, leave_type), classes(name), "
+        "original_teacher:teachers!leave_coverage_original_teacher_id_fkey(name), "
+        "substitute_teacher:teachers!leave_coverage_substitute_teacher_id_fkey(name)"
+    ).order("created_at", desc=True).execute()
+    return res.data
+
+
+@app.post("/api/leave-coverage/resolve")
+async def resolve_coverage(body: CoverageResolveRequest):
+    """
+    Assign a substitute teacher to a coverage slot:
+    1. Update leave_coverage status -> resolved + set substitute_teacher_id
+    2. Update the actual timetable_slot teacher_id for that day
+       (we store a note that this is a temp override — the slot is modified directly)
+    """
+    # Fetch coverage record
+    cov_res = supabase.table("leave_coverage").select("*").eq("id", body.coverage_id).single().execute()
+    cov = cov_res.data
+    if not cov:
+        raise HTTPException(status_code=404, detail="Coverage record not found")
+
+    # Update timetable slot teacher
+    supabase.table("timetable_slots").update(
+        {"teacher_id": body.substitute_teacher_id}
+    ).eq("id", cov["timetable_slot_id"]).execute()
+
+    # Mark coverage resolved
+    res = supabase.table("leave_coverage").update({
+        "substitute_teacher_id": body.substitute_teacher_id,
+        "status": "resolved",
+    }).eq("id", body.coverage_id).execute()
+
+    return res.data
+
+
+@app.post("/api/leave-coverage/ignore")
+async def ignore_coverage(body: CoverageIgnoreRequest):
+    """Mark a coverage record as ignored (past date, no action needed)."""
+    res = supabase.table("leave_coverage").update(
+        {"status": "ignored"}
+    ).eq("id", body.coverage_id).execute()
+    return res.data
+
+
+@app.get("/api/leave-coverage/pending-count")
+async def get_pending_coverage_count():
+    """Count of unresolved (pending) coverage records — for dashboard badge."""
+    res = supabase.table("leave_coverage").select("id", count="exact").eq("status", "pending").execute()
+    return {"count": res.count or 0}
+
+
+@app.get("/api/leave-coverage/substitute-suggestions/{coverage_id}")
+async def get_substitute_suggestions(coverage_id: str):
+    """
+    Return teachers sorted by suitability:
+    1. Same-subject teachers (from teaching_assignments) who are NOT on leave that day
+    2. All other available teachers
+    Excludes the original teacher.
+    """
+    from datetime import datetime
+
+    cov_res = supabase.table("leave_coverage").select("*").eq("id", coverage_id).single().execute()
+    cov = cov_res.data
+    if not cov:
+        raise HTTPException(status_code=404, detail="Coverage not found")
+
+    leave_res = supabase.table("leave_records").select("date").eq("id", cov["leave_record_id"]).single().execute()
+    leave_date = leave_res.data["date"] if leave_res.data else None
+
+    # Get all active teachers except original
+    teachers_res = supabase.table("teachers").select("id, name, subject_expertise, max_periods_per_day").eq("is_active", True).execute()
+    all_teachers = [t for t in (teachers_res.data or []) if t["id"] != cov["original_teacher_id"]]
+
+    # Teachers on leave that same date
+    on_leave_ids = set()
+    if leave_date:
+        leave_res2 = supabase.table("leave_records").select("teacher_id").eq("date", leave_date).execute()
+        on_leave_ids = {r["teacher_id"] for r in (leave_res2.data or [])}
+
+    # Teachers who teach the same subject (by assignment or expertise)
+    same_subj_res = supabase.table("teaching_assignments").select("teacher_id").eq("subject", cov["subject"]).execute()
+    same_subj_ids = {r["teacher_id"] for r in (same_subj_res.data or [])}
+
+    # Teachers who teach this class (preferred)
+    class_assign_res = supabase.table("teaching_assignments").select("teacher_id").eq("class_id", cov["class_id"]).execute()
+    class_teacher_ids = {r["teacher_id"] for r in (class_assign_res.data or [])}
+
+    # How many timetable periods each teacher already has on that day-of-week
+    # (to check against max_periods_per_day)
+    day_of_week = cov["day"]  # e.g. "Wednesday"
+    all_slots_res = supabase.table("timetable_slots").select("teacher_id, day").execute()
+    periods_on_day: dict = {}
+    for slot in (all_slots_res.data or []):
+        if slot["day"] == day_of_week and slot["teacher_id"]:
+            tid = slot["teacher_id"]
+            periods_on_day[tid] = periods_on_day.get(tid, 0) + 1
+
+    # How many periods each teacher already teaches THIS class per week
+    class_slots_res = supabase.table("timetable_slots").select("teacher_id").eq("class_id", cov["class_id"]).execute()
+    periods_in_class: dict = {}
+    for slot in (class_slots_res.data or []):
+        if slot["teacher_id"]:
+            tid = slot["teacher_id"]
+            periods_in_class[tid] = periods_in_class.get(tid, 0) + 1
+
+    # Max periods/week for this subject in this class
+    subj_config_res = supabase.table("class_subjects").select("periods_per_week").eq("class_id", cov["class_id"]).eq("subject", cov["subject"]).execute()
+    subj_max_per_week = subj_config_res.data[0]["periods_per_week"] if subj_config_res.data else None
+
+    result = []
+    for t in all_teachers:
+        tid = t["id"]
+        is_on_leave = tid in on_leave_ids
+        teaches_subject = tid in same_subj_ids or cov["subject"] in (t.get("subject_expertise") or [])
+        teaches_this_class = tid in class_teacher_ids
+
+        # Overload check: periods on that day vs max_periods_per_day
+        current_day_periods = periods_on_day.get(tid, 0)
+        max_day = t.get("max_periods_per_day") or 6
+        overloaded_day = current_day_periods >= max_day
+
+        # Weekly class cap check: if teacher already at or above periods_per_week for this subject/class
+        current_class_periods = periods_in_class.get(tid, 0)
+        overloaded_class = subj_max_per_week is not None and current_class_periods >= subj_max_per_week
+
+        unavailable = is_on_leave or overloaded_day or overloaded_class
+
+        result.append({
+            **t,
+            "teaches_subject": teaches_subject,
+            "teaches_this_class": teaches_this_class,
+            "is_on_leave": is_on_leave,
+            "overloaded_day": overloaded_day,
+            "overloaded_class": overloaded_class,
+            "unavailable": unavailable,
+            "current_day_periods": current_day_periods,
+            "max_periods_per_day": max_day,
+        })
+
+    # Sort: unavailable last, then prefer same-subject + same-class, then alphabetical
+    result.sort(key=lambda t: (
+        t["unavailable"],
+        not t["teaches_subject"],
+        not t["teaches_this_class"],
+        t["name"]
+    ))
+    return result
 
 # ---- Teacher Load ----
 

@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { useLocation } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import {
   CalendarDays,
@@ -17,6 +18,10 @@ import {
   History,
   Calendar,
   Loader2,
+  ShieldAlert,
+  UserCheck,
+  Check,
+  EyeOff,
 } from 'lucide-react'
 
 // --------------- Helpers ---------------
@@ -93,7 +98,9 @@ function DurationBadge({ duration }) {
 // --------------- Main Component ---------------
 
 export default function LeavePage() {
-  const [activeTab, setActiveTab] = useState('calendar')
+  const location = useLocation()
+  const initialTab = new URLSearchParams(location.search).get('tab') || 'calendar'
+  const [activeTab, setActiveTab] = useState(initialTab)
 
   // Calendar state
   const today = new Date()
@@ -119,12 +126,21 @@ export default function LeavePage() {
   const [sortCol, setSortCol] = useState('date')
   const [sortDir, setSortDir] = useState('desc')
 
+  // Coverage state
+  const [coverageRecords, setCoverageRecords] = useState([])
+  const [loadingCoverage, setLoadingCoverage] = useState(false)
+  const [coverageFilter, setCoverageFilter] = useState('pending') // 'pending' | 'all'
+  const [expandedCoverage, setExpandedCoverage] = useState(null) // coverage id being resolved
+  const [substituteSuggestions, setSubstituteSuggestions] = useState([]) // suggestions for expanded
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false)
+  const [resolvingId, setResolvingId] = useState(null)
+
   // ----- Fetch teachers once -----
   useEffect(() => {
     async function load() {
       const { data } = await supabase
         .from('teachers')
-        .select('id, name')
+        .select('id, name, subject_expertise')
         .eq('is_active', true)
         .order('name')
       if (data) setTeachers(data)
@@ -215,6 +231,62 @@ export default function LeavePage() {
     fetchMonthLeaves()
   }
 
+  // ----- Coverage: fetch all records -----
+  const fetchCoverage = useCallback(async () => {
+    setLoadingCoverage(true)
+    const { data } = await supabase
+      .from('leave_coverage')
+      .select(`
+        *,
+        leave_records(date, duration, leave_type),
+        classes(name),
+        original_teacher:teachers!leave_coverage_original_teacher_id_fkey(name),
+        substitute_teacher:teachers!leave_coverage_substitute_teacher_id_fkey(name)
+      `)
+      .order('created_at', { ascending: false })
+    if (data) setCoverageRecords(data)
+    setLoadingCoverage(false)
+  }, [])
+
+  useEffect(() => {
+    if (activeTab === 'coverage') fetchCoverage()
+  }, [activeTab, fetchCoverage])
+
+  // ----- Coverage: load substitute suggestions for a record -----
+  async function loadSuggestions(coverageId) {
+    if (expandedCoverage === coverageId) { setExpandedCoverage(null); return }
+    setExpandedCoverage(coverageId)
+    setLoadingSuggestions(true)
+    setSubstituteSuggestions([])
+    const res = await fetch(`http://localhost:8000/api/leave-coverage/substitute-suggestions/${coverageId}`)
+    const data = await res.json()
+    setSubstituteSuggestions(data)
+    setLoadingSuggestions(false)
+  }
+
+  // ----- Coverage: resolve (assign substitute) -----
+  async function resolveWithSubstitute(coverageId, substituteTeacherId) {
+    setResolvingId(coverageId)
+    await fetch('http://localhost:8000/api/leave-coverage/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ coverage_id: coverageId, substitute_teacher_id: substituteTeacherId }),
+    })
+    setExpandedCoverage(null)
+    setResolvingId(null)
+    fetchCoverage()
+  }
+
+  // ----- Coverage: ignore -----
+  async function ignoreCoverage(coverageId) {
+    await fetch('http://localhost:8000/api/leave-coverage/ignore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ coverage_id: coverageId }),
+    })
+    fetchCoverage()
+  }
+
   // ----- Open modal -----
   function openModal(date) {
     setModalDate(date)
@@ -251,6 +323,20 @@ export default function LeavePage() {
         >
           <History className="w-4 h-4" />
           Leave History
+        </button>
+        <button
+          onClick={() => setActiveTab('coverage')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium transition-colors ${
+            activeTab === 'coverage' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600 hover:text-gray-900'
+          }`}
+        >
+          <ShieldAlert className="w-4 h-4" />
+          Coverage
+          {coverageRecords.filter(c => c.status === 'pending').length > 0 && (
+            <span className="ml-1 px-1.5 py-0.5 text-xs font-bold bg-red-500 text-white rounded-full">
+              {coverageRecords.filter(c => c.status === 'pending').length}
+            </span>
+          )}
         </button>
       </div>
 
@@ -514,16 +600,202 @@ export default function LeavePage() {
         </div>
       )}
 
+      {/* ===================== COVERAGE TAB ===================== */}
+      {activeTab === 'coverage' && (
+        <div className="space-y-4">
+          {/* Filter bar */}
+          <div className="flex items-center gap-2">
+            {['pending', 'all'].map(f => (
+              <button
+                key={f}
+                onClick={() => setCoverageFilter(f)}
+                className={`px-3 py-1.5 rounded-lg text-sm font-medium border transition-colors capitalize ${
+                  coverageFilter === f
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-gray-600 border-gray-200 hover:border-gray-300'
+                }`}
+              >
+                {f === 'pending' ? 'Needs Action' : 'All Records'}
+              </button>
+            ))}
+            <button onClick={async () => {
+              await fetch('http://localhost:8000/api/leave-coverage/detect-all', { method: 'POST' })
+              fetchCoverage()
+            }} className="ml-auto px-3 py-1.5 text-sm text-gray-500 hover:text-gray-800 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors">
+              Refresh
+            </button>
+          </div>
+
+          {loadingCoverage ? (
+            <div className="flex items-center justify-center py-20">
+              <Loader2 className="w-6 h-6 text-blue-600 animate-spin" />
+            </div>
+          ) : (() => {
+            const shown = coverageFilter === 'pending'
+              ? coverageRecords.filter(c => c.status === 'pending')
+              : coverageRecords
+            const isPast = (dateStr) => new Date(dateStr) < new Date(new Date().toDateString())
+
+            if (shown.length === 0) return (
+              <div className="bg-white rounded-xl border border-gray-200 flex flex-col items-center justify-center py-20 text-gray-500">
+                <Check className="w-10 h-10 text-green-500 mb-3" />
+                <p className="font-medium">All coverage slots are handled</p>
+                <p className="text-sm text-gray-400 mt-1">No pending substitutions needed</p>
+              </div>
+            )
+
+            return shown.map(cov => {
+              const past = isPast(cov.leave_records?.date)
+              const isExpanded = expandedCoverage === cov.id
+              return (
+                <div key={cov.id} className={`bg-white rounded-xl border overflow-hidden ${
+                  cov.status === 'pending' ? 'border-amber-200' : cov.status === 'resolved' ? 'border-green-200' : 'border-gray-200'
+                }`}>
+                  {/* Card header */}
+                  <div className="px-5 py-4 flex items-start justify-between gap-4">
+                    <div className="flex items-start gap-3">
+                      <div className={`mt-0.5 w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${
+                        cov.status === 'pending' ? 'bg-amber-100 text-amber-600' :
+                        cov.status === 'resolved' ? 'bg-green-100 text-green-600' :
+                        'bg-gray-100 text-gray-400'
+                      }`}>
+                        {cov.status === 'resolved' ? <CheckCircle2 className="w-4 h-4" /> :
+                         cov.status === 'ignored' ? <EyeOff className="w-4 h-4" /> :
+                         <ShieldAlert className="w-4 h-4" />}
+                      </div>
+                      <div>
+                        <p className="font-semibold text-gray-900">
+                          {cov.original_teacher?.name} · {cov.subject}
+                        </p>
+                        <p className="text-sm text-gray-500 mt-0.5">
+                          {cov.classes?.name} · Period {cov.period_number} · {cov.day}
+                          {' · '}
+                          <span className="font-medium text-gray-700">{cov.leave_records?.date}</span>
+                          {past && <span className="ml-2 text-xs text-gray-400">(past)</span>}
+                        </p>
+                        {cov.status === 'resolved' && (
+                          <p className="text-sm text-green-700 mt-1 font-medium">
+                            ✓ Substitute: {cov.substitute_teacher?.name}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-shrink-0">
+                      {(cov.status === 'pending' || cov.status === 'resolved') && (
+                        <>
+                          <button
+                            onClick={() => loadSuggestions(cov.id)}
+                            className={`flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg transition-colors ${
+                              cov.status === 'resolved'
+                                ? 'border border-gray-300 text-gray-600 hover:bg-gray-50'
+                                : 'bg-blue-600 text-white hover:bg-blue-700'
+                            }`}
+                          >
+                            <UserCheck className="w-3.5 h-3.5" />
+                            {isExpanded ? 'Hide' : cov.status === 'resolved' ? 'Change Substitute' : 'Assign Substitute'}
+                          </button>
+                          {cov.status === 'pending' && past && (
+                            <button
+                              onClick={() => ignoreCoverage(cov.id)}
+                              className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border border-gray-200 text-gray-500 rounded-lg hover:bg-gray-50 transition-colors"
+                            >
+                              <EyeOff className="w-3.5 h-3.5" />
+                              Ignore
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Substitute picker */}
+                  {isExpanded && (
+                    <div className="border-t border-gray-100 bg-gray-50 px-5 py-4">
+                      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">
+                        Select Substitute Teacher
+                      </p>
+                      {loadingSuggestions ? (
+                        <div className="flex items-center gap-2 text-sm text-gray-500 py-2">
+                          <Loader2 className="w-4 h-4 animate-spin" /> Loading suggestions...
+                        </div>
+                      ) : substituteSuggestions.length === 0 ? (
+                        <p className="text-sm text-gray-500">No available teachers found.</p>
+                      ) : (
+                        <div className="space-y-2 max-h-64 overflow-y-auto">
+                          {substituteSuggestions.map(t => (
+                            <div key={t.id} className={`flex items-center justify-between px-4 py-3 rounded-lg border bg-white ${
+                              t.unavailable ? 'opacity-50 border-gray-200' : 'border-gray-200 hover:border-blue-300'
+                            }`}>
+                              <div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-sm font-medium text-gray-900">{t.name}</span>
+                                  {t.teaches_subject && (
+                                    <span className="text-xs px-2 py-0.5 bg-blue-50 text-blue-700 rounded-full border border-blue-100">Same subject</span>
+                                  )}
+                                  {t.teaches_this_class && (
+                                    <span className="text-xs px-2 py-0.5 bg-purple-50 text-purple-700 rounded-full border border-purple-100">Teaches this class</span>
+                                  )}
+                                  {t.is_on_leave && (
+                                    <span className="text-xs px-2 py-0.5 bg-red-50 text-red-600 rounded-full border border-red-100">On leave</span>
+                                  )}
+                                  {t.overloaded_day && !t.is_on_leave && (
+                                    <span className="text-xs px-2 py-0.5 bg-orange-50 text-orange-600 rounded-full border border-orange-100">
+                                      Max periods reached ({t.current_day_periods}/{t.max_periods_per_day})
+                                    </span>
+                                  )}
+                                  {t.overloaded_class && !t.is_on_leave && !t.overloaded_day && (
+                                    <span className="text-xs px-2 py-0.5 bg-orange-50 text-orange-600 rounded-full border border-orange-100">At class period limit</span>
+                                  )}
+                                </div>
+                                {(t.subject_expertise || []).length > 0 && (
+                                  <p className="text-xs text-gray-400 mt-0.5">{t.subject_expertise.join(', ')}</p>
+                                )}
+                              </div>
+                              {!t.unavailable ? (
+                                <button
+                                  disabled={resolvingId === cov.id}
+                                  onClick={() => resolveWithSubstitute(cov.id, t.id)}
+                                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors disabled:opacity-50"
+                                >
+                                  {resolvingId === cov.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                                  Assign
+                                </button>
+                              ) : (
+                                <span className="text-xs text-gray-400 italic">Unavailable</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          })()}
+        </div>
+      )}
+
       {/* ===================== ADD LEAVE MODAL ===================== */}
       {modalOpen && (
         <AddLeaveModal
           initialDate={modalDate}
           teachers={teachers}
           onClose={() => setModalOpen(false)}
-          onSaved={() => {
+          onSaved={async (savedLeaveIds) => {
             setModalOpen(false)
             fetchMonthLeaves()
             if (activeTab === 'history') fetchHistory()
+            // Auto-detect coverage conflicts for each saved leave
+            if (savedLeaveIds?.length) {
+              const results = await Promise.all(savedLeaveIds.map(id =>
+                fetch(`http://localhost:8000/api/leave-coverage/detect/${id}`, { method: 'POST' }).then(r => r.json())
+              ))
+              fetchCoverage()
+              // Only switch to coverage tab if conflicts were actually detected
+              const hasConflicts = results.some(r => r.created > 0)
+              if (hasConflicts) setActiveTab('coverage')
+            }
           }}
         />
       )}
@@ -549,6 +821,31 @@ function AddLeaveModal({ initialDate, teachers, onClose, onSaved }) {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [teacherSearch, setTeacherSearch] = useState({})
+  const [teacherDropdownOpen, setTeacherDropdownOpen] = useState({})
+  const [subjectFilter, setSubjectFilter] = useState({})
+  const [subjectFilterOpen, setSubjectFilterOpen] = useState({})
+  const [allSubjects, setAllSubjects] = useState([])
+  // teacherSubjectMap: { teacher_id -> Set of subjects they're assigned to teach }
+  const [teacherSubjectMap, setTeacherSubjectMap] = useState({})
+
+  // Fetch subjects and teacher assignments for the filter
+  useEffect(() => {
+    Promise.all([
+      supabase.from('class_subjects').select('subject'),
+      supabase.from('teaching_assignments').select('teacher_id, subject'),
+    ]).then(([subjectsRes, assignmentsRes]) => {
+      if (subjectsRes.data)
+        setAllSubjects([...new Set(subjectsRes.data.map((r) => r.subject))].sort())
+      if (assignmentsRes.data) {
+        const map = {}
+        assignmentsRes.data.forEach(({ teacher_id, subject }) => {
+          if (!map[teacher_id]) map[teacher_id] = new Set()
+          map[teacher_id].add(subject)
+        })
+        setTeacherSubjectMap(map)
+      }
+    })
+  }, [])
 
   // Update a specific entry field
   function updateEntry(index, field, value) {
@@ -600,13 +897,15 @@ function AddLeaveModal({ initialDate, teachers, onClose, onSaved }) {
         return
       }
 
-      // Check quota
+      // Check quota using DB view fields: emergency_remaining / earned_remaining
       if (entry.balance) {
-        if (entry.leave_type === 'emergency' && entry.balance.emergency_remaining <= 0) {
+        const emergencyRemaining = entry.balance.emergency_remaining ?? entry.balance.emergency_leave_quota - (entry.balance.emergency_taken || 0)
+        const earnedRemaining = entry.balance.earned_remaining ?? entry.balance.earned_leave_quota - (entry.balance.earned_taken || 0)
+        if (entry.leave_type === 'emergency' && emergencyRemaining <= 0) {
           setError(`Entry ${i + 1}: Emergency leave quota exhausted for this teacher.`)
           return
         }
-        if (entry.leave_type === 'earned' && entry.balance.earned_remaining <= 0) {
+        if (entry.leave_type === 'earned' && earnedRemaining <= 0) {
           setError(`Entry ${i + 1}: Earned leave quota exhausted for this teacher.`)
           return
         }
@@ -651,7 +950,10 @@ function AddLeaveModal({ initialDate, teachers, onClose, onSaved }) {
       reason: entry.reason.trim(),
     }))
 
-    const { error: insertError } = await supabase.from('leave_records').insert(records)
+    const { data: inserted, error: insertError } = await supabase
+      .from('leave_records')
+      .insert(records)
+      .select('id')
 
     if (insertError) {
       setError(insertError.message)
@@ -659,7 +961,7 @@ function AddLeaveModal({ initialDate, teachers, onClose, onSaved }) {
       return
     }
 
-    onSaved()
+    onSaved(inserted?.map(r => r.id) || [])
   }
 
   return (
@@ -710,7 +1012,53 @@ function AddLeaveModal({ initialDate, teachers, onClose, onSaved }) {
 
               {/* Teacher Selector */}
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1.5">Teacher</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-sm font-medium text-gray-700">Teacher</label>
+                  <button
+                    type="button"
+                    onClick={() => setSubjectFilterOpen((prev) => ({ ...prev, [index]: !prev[index] }))}
+                    className={`text-xs px-2 py-1 rounded-md border transition-colors ${
+                      subjectFilter[index]
+                        ? 'bg-blue-50 border-blue-300 text-blue-700'
+                        : 'border-gray-200 text-gray-500 hover:border-gray-300 hover:text-gray-700'
+                    }`}
+                  >
+                    {subjectFilter[index] ? `Subject: ${subjectFilter[index]}` : 'Filter by subject'}
+                  </button>
+                </div>
+
+                {/* Subject filter — shown only when toggled */}
+                {subjectFilterOpen[index] && (
+                  <div className="mb-2 flex gap-2">
+                    <select
+                      value={subjectFilter[index] || ''}
+                      onChange={(e) => {
+                        setSubjectFilter((prev) => ({ ...prev, [index]: e.target.value }))
+                        if (!e.target.value) setSubjectFilterOpen((prev) => ({ ...prev, [index]: false }))
+                      }}
+                      autoFocus
+                      className="flex-1 px-3 py-2 border border-blue-300 rounded-lg text-sm text-gray-700 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                    >
+                      <option value="">All subjects</option>
+                      {allSubjects.map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                    {subjectFilter[index] && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubjectFilter((prev) => ({ ...prev, [index]: '' }))
+                          setSubjectFilterOpen((prev) => ({ ...prev, [index]: false }))
+                        }}
+                        className="px-2 py-1 text-xs text-gray-500 hover:text-red-600 border border-gray-200 rounded-lg hover:border-red-200 transition-colors"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="relative">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
                   <input
@@ -719,39 +1067,54 @@ function AddLeaveModal({ initialDate, teachers, onClose, onSaved }) {
                     value={teacherSearch[index] ?? (entry.teacher_id ? teachers.find((t) => t.id === entry.teacher_id)?.name || '' : '')}
                     onChange={(e) => {
                       setTeacherSearch((prev) => ({ ...prev, [index]: e.target.value }))
+                      setTeacherDropdownOpen((prev) => ({ ...prev, [index]: true }))
                       if (entry.teacher_id) updateEntry(index, 'teacher_id', '')
                     }}
                     onFocus={() => {
                       if (entry.teacher_id) {
                         setTeacherSearch((prev) => ({ ...prev, [index]: '' }))
+                        updateEntry(index, 'teacher_id', '')
                       }
+                      setTeacherDropdownOpen((prev) => ({ ...prev, [index]: true }))
                     }}
+                    onBlur={() => setTimeout(() => setTeacherDropdownOpen((prev) => ({ ...prev, [index]: false })), 150)}
                     className="w-full pl-9 pr-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-colors text-sm"
                   />
                   {/* Dropdown */}
-                  {!entry.teacher_id && (teacherSearch[index] !== undefined) && (
-                    <div className="absolute z-10 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg max-h-40 overflow-y-auto">
-                      {teachers
-                        .filter((t) => t.name.toLowerCase().includes((teacherSearch[index] || '').toLowerCase()))
-                        .map((t) => (
+                  {!entry.teacher_id && teacherDropdownOpen[index] && (() => {
+                    const filtered = teachers.filter((t) => {
+                      const matchesName = t.name.toLowerCase().includes((teacherSearch[index] || '').toLowerCase())
+                      const matchesSubject = !subjectFilter[index] ||
+                        (teacherSubjectMap[t.id]?.has(subjectFilter[index]) ?? false) ||
+                        (t.subject_expertise || []).includes(subjectFilter[index])
+                      return matchesName && matchesSubject
+                    })
+                    return (
+                      <div className="absolute z-10 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg max-h-52 overflow-y-auto">
+                        {filtered.length === 0 ? (
+                          <div className="px-3 py-3 text-sm text-gray-500">No teachers found</div>
+                        ) : filtered.map((t) => (
                           <button
                             key={t.id}
                             type="button"
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={() => {
                               updateEntry(index, 'teacher_id', t.id)
                               setTeacherSearch((prev) => ({ ...prev, [index]: undefined }))
+                              setTeacherDropdownOpen((prev) => ({ ...prev, [index]: false }))
                               fetchBalance(index, t.id)
                             }}
-                            className="w-full text-left px-3 py-2 text-sm hover:bg-blue-50 hover:text-blue-700 transition-colors"
+                            className="w-full text-left px-3 py-2.5 hover:bg-blue-50 transition-colors border-b border-gray-50 last:border-0"
                           >
-                            {t.name}
+                            <div className="text-sm font-medium text-gray-800">{t.name}</div>
+                            {(t.subject_expertise || []).length > 0 && (
+                              <div className="text-xs text-gray-400 mt-0.5">{t.subject_expertise.join(', ')}</div>
+                            )}
                           </button>
                         ))}
-                      {teachers.filter((t) => t.name.toLowerCase().includes((teacherSearch[index] || '').toLowerCase())).length === 0 && (
-                        <div className="px-3 py-2 text-sm text-gray-500">No teachers found</div>
-                      )}
-                    </div>
-                  )}
+                      </div>
+                    )
+                  })()}
                 </div>
               </div>
 

@@ -13,7 +13,7 @@ import {
   AlertTriangle
 } from 'lucide-react'
 
-const PREDEFINED_SUBJECTS = [
+const FALLBACK_SUBJECTS = [
   'Math', 'Science', 'English', 'Hindi', 'Social Studies',
   'Computer', 'Art', 'Music', 'PE', 'Sanskrit'
 ]
@@ -37,7 +37,7 @@ function getSubjectColor(subject) {
 
 // ─── Teacher Modal ────────────────────────────────────────────────────────────
 
-function TeacherModal({ isOpen, onClose, onSave, teacher }) {
+function TeacherModal({ isOpen, onClose, onSave, teacher, allSubjects }) {
   const [form, setForm] = useState({
     name: '',
     phone: '',
@@ -172,7 +172,7 @@ function TeacherModal({ isOpen, onClose, onSave, teacher }) {
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-2">Subject Expertise</label>
             <div className="flex flex-wrap gap-2 mb-3">
-              {PREDEFINED_SUBJECTS.map((subject) => {
+              {(allSubjects || FALLBACK_SUBJECTS).map((subject) => {
                 const selected = form.subject_expertise.includes(subject)
                 return (
                   <button
@@ -193,7 +193,7 @@ function TeacherModal({ isOpen, onClose, onSave, teacher }) {
             </div>
             {/* Custom subjects already added */}
             {form.subject_expertise
-              .filter((s) => !PREDEFINED_SUBJECTS.includes(s))
+              .filter((s) => !(allSubjects || FALLBACK_SUBJECTS).includes(s))
               .map((s) => (
                 <span
                   key={s}
@@ -238,7 +238,8 @@ function TeacherModal({ isOpen, onClose, onSave, teacher }) {
               min={1}
               max={12}
               value={form.max_periods_per_day}
-              onChange={(e) => setForm({ ...form, max_periods_per_day: parseInt(e.target.value) || 1 })}
+              onChange={(e) => setForm({ ...form, max_periods_per_day: e.target.value === '' ? '' : parseInt(e.target.value) })}
+              onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 1) setForm(f => ({ ...f, max_periods_per_day: 1 })) }}
               className="w-24 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
             />
           </div>
@@ -347,15 +348,16 @@ function TeacherDetail({ teacherId }) {
           <p className="text-sm text-gray-400">No leave balance records</p>
         ) : (
           <div className="space-y-2">
-            {leaveBalance.map((b) => {
-              const used = b.used || 0
-              const total = b.total_allowed || 0
+            {leaveBalance.flatMap((b) => [
+              { key: 'emergency', label: 'Emergency', used: b.emergency_taken || 0, total: b.emergency_leave_quota || 0 },
+              { key: 'earned', label: 'Earned', used: b.earned_taken || 0, total: b.earned_leave_quota || 0 },
+            ]).map(({ key, label, used, total }) => {
               const remaining = total - used
               const pct = total > 0 ? Math.round((used / total) * 100) : 0
               return (
-                <div key={b.id} className="p-3 bg-gray-50 rounded-lg">
+                <div key={key} className="p-3 bg-gray-50 rounded-lg">
                   <div className="flex items-center justify-between mb-1">
-                    <span className="text-sm font-medium text-gray-700 capitalize">{b.leave_type}</span>
+                    <span className="text-sm font-medium text-gray-700">{label}</span>
                     <span className="text-xs text-gray-500">
                       {used}/{total} used &middot; {remaining} remaining
                     </span>
@@ -418,9 +420,12 @@ export default function TeachersPage() {
   const [deactivateTarget, setDeactivateTarget] = useState(null)
   const [deactivating, setDeactivating] = useState(false)
   const [expandedId, setExpandedId] = useState(null)
+  const [allSubjects, setAllSubjects] = useState(FALLBACK_SUBJECTS)
 
   useEffect(() => {
     fetchTeachers()
+    supabase.from('school_config').select('all_subjects').limit(1).single()
+      .then(({ data }) => { if (data?.all_subjects?.length) setAllSubjects(data.all_subjects) })
   }, [])
 
   async function fetchTeachers() {
@@ -567,6 +572,7 @@ export default function TeachersPage() {
         }}
         onSave={handleSaveTeacher}
         teacher={editingTeacher}
+        allSubjects={allSubjects}
       />
 
       {/* Deactivate Dialog */}
