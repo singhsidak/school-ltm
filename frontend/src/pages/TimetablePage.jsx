@@ -13,7 +13,8 @@ import {
   GraduationCap,
   Check,
   AlertCircle,
-  ChevronDown
+  ChevronDown,
+  ArrowRight,
 } from 'lucide-react'
 
 const FALLBACK_SUBJECTS = [
@@ -356,6 +357,7 @@ function MissingTeacherModal({ subjects, onCancel }) {
 
 // ─── Tab 1: Timetable Grid ────────────────────────────────────────
 function TimetableGrid() {
+  const navigate = useNavigate()
   const [config, setConfig] = useState(null)
   const [breaks, setBreaks] = useState([])
   const [classes, setClasses] = useState([])
@@ -366,6 +368,7 @@ function TimetableGrid() {
   const [allClassSlots, setAllClassSlots] = useState([]) // slots across ALL classes for teacher conflict check
   const [coverageMap, setCoverageMap] = useState({}) // key: "day-period" -> coverage record
   const [unsolvedConflictSet, setUnsolvedConflictSet] = useState(new Set()) // key: "day-period" with no substitute
+  const [conflictLeaveMap, setConflictLeaveMap] = useState({}) // key: "day-period" -> { teacherName, leaveType, leaveDate }
   const [editMode, setEditMode] = useState(false)
   const [coveragePopup, setCoveragePopup] = useState(null) // coverage record to show in popup
   const [liveValidationError, setLiveValidationError] = useState(null)
@@ -414,62 +417,42 @@ function TimetableGrid() {
 
   async function fetchClassData(classId) {
     try {
-      // Compute this week's date range for leave lookup
-      const today = new Date()
-      const dow = today.getDay()
-      const monday = new Date(today)
-      monday.setDate(today.getDate() - (dow === 0 ? 6 : dow - 1))
-      const sunday = new Date(monday)
-      sunday.setDate(monday.getDate() + 6)
-      const weekStart = monday.toISOString().slice(0, 10)
-      const weekEnd = sunday.toISOString().slice(0, 10)
-
-      const [slotsRes, subjectsRes, assignmentsRes, coverageRes, allSlotsRes, leavesRes] = await Promise.all([
+      const [slotsRes, subjectsRes, assignmentsRes, resolvedCovRes, allSlotsRes, pendingCovRes] = await Promise.all([
         supabase.from('timetable_slots').select('*, teachers(name)').eq('class_id', classId),
         supabase.from('class_subjects').select('*').eq('class_id', classId),
         supabase.from('teaching_assignments').select('*, teachers(name, max_periods_per_day)').eq('class_id', classId),
-        supabase.from('leave_coverage').select('*, original_teacher:teachers!leave_coverage_original_teacher_id_fkey(name), substitute_teacher:teachers!leave_coverage_substitute_teacher_id_fkey(name), leave_records(duration, leave_type)').eq('class_id', classId).eq('status', 'resolved'),
+        supabase.from('leave_coverage').select('*, original_teacher:teachers!leave_coverage_original_teacher_id_fkey(name), substitute_teacher:teachers!leave_coverage_substitute_teacher_id_fkey(name), leave_records(duration, leave_type, date)').eq('class_id', classId).eq('status', 'resolved'),
         supabase.from('timetable_slots').select('class_id, day, period_number, teacher_id'),
-        supabase.from('leave_records').select('teacher_id, date').gte('date', weekStart).lte('date', weekEnd),
+        supabase.from('leave_coverage').select('*, original_teacher:teachers!leave_coverage_original_teacher_id_fkey(name), leave_records(duration, leave_type, date)').eq('class_id', classId).eq('status', 'pending'),
       ])
 
       const fetchedSlots = slotsRes.data || []
-      const resolvedCoverage = coverageRes.data || []
-      const leaves = leavesRes.data || []
+      const resolvedCoverage = resolvedCovRes.data || []
+      const pendingCoverage = pendingCovRes.data || []
 
       setSlots(fetchedSlots)
       setClassSubjects(subjectsRes.data || [])
       setAssignments(assignmentsRes.data || [])
       setAllClassSlots(allSlotsRes.data || [])
 
-      // Build resolved coverage set: "day-period" keys already handled
-      const resolvedKeys = new Set(resolvedCoverage.map(c => `${c.day}-${c.period_number}`))
+      // Resolved coverage: amber highlight (sub assigned)
       setCoverageMap(Object.fromEntries(resolvedCoverage.map(c => [`${c.day}-${c.period_number}`, c])))
 
-      // Build conflict set: slots where teacher is on leave this week AND no resolved substitute
-      // weekISODates maps abbr -> ISO date; timetable days are full names stored in slots
-      const abbrs = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-      const fullNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-      // map full day name -> ISO date for this week
-      const dayToISO = {}
-      abbrs.forEach((_abbr, i) => {
-        const d = new Date(monday)
-        d.setDate(monday.getDate() + i)
-        dayToISO[fullNames[i]] = d.toISOString().slice(0, 10)
-      })
-
-      const leaveSet = new Set(leaves.map(l => `${l.teacher_id}|${l.date}`))
+      // Pending coverage: red highlight (no sub yet) — comes directly from leave_coverage table
       const conflicts = new Set()
-      fetchedSlots.forEach(s => {
-        if (!s.teacher_id) return
-        const isoDate = dayToISO[s.day]
-        if (!isoDate) return
-        if (leaveSet.has(`${s.teacher_id}|${isoDate}`)) {
-          const key = `${s.day}-${s.period_number}`
-          if (!resolvedKeys.has(key)) conflicts.add(key)
+      const newConflictLeaveMap = {}
+      pendingCoverage.forEach(c => {
+        const key = `${c.day}-${c.period_number}`
+        conflicts.add(key)
+        newConflictLeaveMap[key] = {
+          teacherName: c.original_teacher?.name || '',
+          leaveType: c.leave_records?.leave_type || '',
+          leaveDate: c.leave_records?.date || '',
+          duration: c.leave_records?.duration || '',
         }
       })
       setUnsolvedConflictSet(conflicts)
+      setConflictLeaveMap(newConflictLeaveMap)
     } catch (err) {
       console.error('Error fetching class data:', err)
     }
@@ -588,7 +571,7 @@ function TimetableGrid() {
           teacher_id: s.teacher_id,
         }))
       }
-      const res = await fetch('/api/timetable/generate/' + selectedClassId, {
+      const res = await fetch(`${import.meta.env.VITE_API_URL}/api/timetable/generate/` + selectedClassId, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -632,7 +615,7 @@ function TimetableGrid() {
     if (!previewData) return
     setConfirming(true)
     try {
-      const res = await fetch('/api/timetable/confirm/' + selectedClassId, {
+      const res = await fetch(`${import.meta.env.VITE_API_URL}/api/timetable/confirm/` + selectedClassId, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ slots: editedSlots ?? previewData.slots }),
@@ -675,7 +658,7 @@ function TimetableGrid() {
     }
   }
 
-  const days = config?.school_days || DEFAULT_DAYS
+  const days = (config?.school_days?.length ? config.school_days : null) ?? DEFAULT_DAYS
   const periodsPerDay = config?.periods_per_day || 8
 
   // Compute dates for the current week keyed by day abbreviation
@@ -911,12 +894,18 @@ function TimetableGrid() {
                           {(() => {
                             const coverage = coverageMap[`${day}-${period}`]
                             const isConflict = unsolvedConflictSet.has(`${day}-${period}`)
-                            const isPopupOpen = coveragePopup?.id === coverage?.id
+                            const conflictInfo = conflictLeaveMap[`${day}-${period}`]
+                            const isPopupOpen = (coveragePopup != null && coverage != null && coveragePopup?.id === coverage?.id) ||
+                              (isConflict && coveragePopup?.conflictKey === `${day}-${period}`)
                             return (
                               <div className="relative">
                                 <button
                                   onClick={() => {
                                     if (coverage) { setCoveragePopup(isPopupOpen ? null : coverage); return }
+                                    if (isConflict) {
+                                      setCoveragePopup(isPopupOpen ? null : { conflictKey: `${day}-${period}` })
+                                      return
+                                    }
                                     if (editMode) setActiveCell({ day, period })
                                   }}
                                   className={`w-full min-h-[3rem] text-center rounded transition-colors p-1 ${
@@ -944,7 +933,32 @@ function TimetableGrid() {
                                     <div className="text-[10px] text-gray-300">--</div>
                                   )}
                                 </button>
-                                {isPopupOpen && coverage && (
+
+                                {/* Conflict popup: teacher on leave, no sub yet */}
+                                {isPopupOpen && isConflict && conflictInfo && (
+                                  <div className="absolute z-20 top-full left-1/2 -translate-x-1/2 mt-1 w-64 bg-white border border-red-200 rounded-lg shadow-lg p-3 text-left">
+                                    <div className="flex items-center justify-between mb-2">
+                                      <span className="text-xs font-semibold text-red-700 uppercase tracking-wide">Teacher on Leave</span>
+                                      <button onClick={() => setCoveragePopup(null)} className="text-gray-400 hover:text-gray-600"><X className="w-3 h-3" /></button>
+                                    </div>
+                                    <p className="text-xs text-gray-700 mb-1">
+                                      <span className="font-medium">{conflictInfo.teacherName}</span> is on{' '}
+                                      <span className="font-medium capitalize">{conflictInfo.leaveType}</span> leave
+                                      {conflictInfo.duration ? ` (${conflictInfo.duration.replace('_', ' ')})` : ''} on{' '}
+                                      <span className="font-medium">{conflictInfo.leaveDate}</span>.
+                                    </p>
+                                    <p className="text-xs text-red-600 mb-2">No substitute assigned yet. This period will be uncovered.</p>
+                                    <button
+                                      onClick={() => { setCoveragePopup(null); navigate('/leave?tab=coverage') }}
+                                      className="flex items-center gap-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 px-2.5 py-1.5 rounded-lg transition-colors w-full justify-center"
+                                    >
+                                      Assign Substitute <ArrowRight className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
+
+                                {/* Coverage popup: substitute already assigned */}
+                                {isPopupOpen && coverage && !isConflict && (
                                   <div className="absolute z-20 top-full left-1/2 -translate-x-1/2 mt-1 w-56 bg-white border border-amber-200 rounded-lg shadow-lg p-3 text-left">
                                     <div className="flex items-center justify-between mb-2">
                                       <span className="text-xs font-semibold text-amber-700 uppercase tracking-wide">Substitution</span>
@@ -1259,7 +1273,7 @@ function SubjectSetup() {
     }
   }
 
-  const days = config?.school_days || DEFAULT_DAYS
+  const days = (config?.school_days?.length ? config.school_days : null) ?? DEFAULT_DAYS
   const periodsPerDay = config?.periods_per_day || 8
   const totalAvailable = days.length * periodsPerDay
   const totalAssigned = classSubjects.reduce((sum, s) => sum + (s.periods_per_week || 0), 0)
@@ -1397,7 +1411,8 @@ function SubjectSetup() {
                 type="number"
                 min={1}
                 value={periodsPerWeek}
-                onChange={(e) => setPeriodsPerWeek(e.target.value === '' ? 1 : Math.max(1, parseInt(e.target.value, 10) || 1))}
+                onChange={(e) => setPeriodsPerWeek(e.target.value === '' ? '' : parseInt(e.target.value, 10))}
+                onBlur={(e) => { if (!e.target.value || parseInt(e.target.value) < 1) setPeriodsPerWeek(1) }}
                 onFocus={(e) => e.target.select()}
                 className="w-24 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
               />

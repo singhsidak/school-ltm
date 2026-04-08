@@ -106,6 +106,7 @@ export default function LeavePage() {
   const today = new Date()
   const [viewYear, setViewYear] = useState(today.getFullYear())
   const [viewMonth, setViewMonth] = useState(today.getMonth())
+  const [expandedCalendarDate, setExpandedCalendarDate] = useState(null) // dateStr for "show all" popup
   const [monthLeaves, setMonthLeaves] = useState([])
   const [loadingMonth, setLoadingMonth] = useState(false)
 
@@ -200,11 +201,6 @@ export default function LeavePage() {
     if (viewMonth === 11) { setViewYear(viewYear + 1); setViewMonth(0) }
     else setViewMonth(viewMonth + 1)
   }
-  function goToToday() {
-    setViewYear(today.getFullYear())
-    setViewMonth(today.getMonth())
-  }
-
   // ----- Count leaves per date -----
   function leavesForDate(dateStr) {
     return monthLeaves.filter((l) => l.date === dateStr)
@@ -249,7 +245,11 @@ export default function LeavePage() {
   }, [])
 
   useEffect(() => {
-    if (activeTab === 'coverage') fetchCoverage()
+    if (activeTab === 'coverage') {
+      setLoadingCoverage(true)
+      fetch(`${import.meta.env.VITE_API_URL}/api/leave-coverage/detect-all`, { method: 'POST' })
+        .finally(() => fetchCoverage())
+    }
   }, [activeTab, fetchCoverage])
 
   // ----- Coverage: load substitute suggestions for a record -----
@@ -258,7 +258,7 @@ export default function LeavePage() {
     setExpandedCoverage(coverageId)
     setLoadingSuggestions(true)
     setSubstituteSuggestions([])
-    const res = await fetch(`http://localhost:8000/api/leave-coverage/substitute-suggestions/${coverageId}`)
+    const res = await fetch(`${import.meta.env.VITE_API_URL}/api/leave-coverage/substitute-suggestions/${coverageId}`)
     const data = await res.json()
     setSubstituteSuggestions(data)
     setLoadingSuggestions(false)
@@ -267,7 +267,7 @@ export default function LeavePage() {
   // ----- Coverage: resolve (assign substitute) -----
   async function resolveWithSubstitute(coverageId, substituteTeacherId) {
     setResolvingId(coverageId)
-    await fetch('http://localhost:8000/api/leave-coverage/resolve', {
+    await fetch(`${import.meta.env.VITE_API_URL}/api/leave-coverage/resolve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ coverage_id: coverageId, substitute_teacher_id: substituteTeacherId }),
@@ -279,7 +279,7 @@ export default function LeavePage() {
 
   // ----- Coverage: ignore -----
   async function ignoreCoverage(coverageId) {
-    await fetch('http://localhost:8000/api/leave-coverage/ignore', {
+    await fetch(`${import.meta.env.VITE_API_URL}/api/leave-coverage/ignore`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ coverage_id: coverageId }),
@@ -362,18 +362,33 @@ export default function LeavePage() {
                 <ChevronRight className="w-5 h-5" />
               </button>
             </div>
-            <button
-              onClick={goToToday}
-              className="px-3 py-1.5 text-sm font-medium text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-50 transition-colors"
-            >
-              Today
-            </button>
+            {/* Month/Year jump pickers */}
+            <div className="flex items-center gap-2">
+              <select
+                value={viewMonth}
+                onChange={(e) => setViewMonth(parseInt(e.target.value))}
+                className="px-2 py-1.5 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+              >
+                {MONTH_NAMES.map((m, i) => (
+                  <option key={m} value={i}>{m}</option>
+                ))}
+              </select>
+              <select
+                value={viewYear}
+                onChange={(e) => setViewYear(parseInt(e.target.value))}
+                className="px-2 py-1.5 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+              >
+                {Array.from({ length: 10 }, (_, i) => today.getFullYear() - 2 + i).map(y => (
+                  <option key={y} value={y}>{y}</option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Day Headers */}
           <div className="grid grid-cols-7 border-b border-gray-200">
             {DAY_NAMES.map((d) => (
-              <div key={d} className="py-2.5 text-center text-xs font-semibold text-gray-500 uppercase tracking-wider">
+              <div key={d} className={`py-2.5 text-center text-xs font-semibold uppercase tracking-wider ${d === 'Sun' ? 'text-red-400' : 'text-gray-500'}`}>
                 {d}
               </div>
             ))}
@@ -391,67 +406,81 @@ export default function LeavePage() {
                 const leaves = leavesForDate(dateStr)
                 const isToday = isSameDay(day.date, today)
                 const isCurrentMonth = day.currentMonth
+                const isSunday = day.date.getDay() === 0
+                const isExpanded = expandedCalendarDate === dateStr
 
                 return (
-                  <button
+                  <div
                     key={idx}
-                    onClick={() => openModal(day.date)}
-                    className={`relative min-h-[90px] p-2 border-b border-r border-gray-100 text-left transition-colors hover:bg-blue-50/50 group ${
-                      !isCurrentMonth ? 'bg-gray-50/60' : ''
+                    className={`relative min-h-[90px] p-2 border-b border-r border-gray-100 group ${
+                      isSunday
+                        ? 'bg-red-50/40'
+                        : !isCurrentMonth
+                        ? 'bg-gray-50/60'
+                        : ''
                     }`}
                   >
-                    <span
-                      className={`inline-flex items-center justify-center w-7 h-7 text-sm font-medium rounded-full ${
-                        isToday
-                          ? 'bg-blue-600 text-white ring-2 ring-blue-300'
-                          : isCurrentMonth
-                          ? 'text-gray-900'
-                          : 'text-gray-400'
-                      }`}
-                    >
-                      {day.date.getDate()}
-                    </span>
+                    <div className="flex items-start justify-between">
+                      <button
+                        onClick={() => !isSunday && openModal(day.date)}
+                        className={`inline-flex items-center justify-center w-7 h-7 text-sm font-medium rounded-full transition-colors ${
+                          isToday
+                            ? 'bg-blue-600 text-white ring-2 ring-blue-300'
+                            : isSunday
+                            ? 'text-red-400 cursor-default'
+                            : isCurrentMonth
+                            ? 'text-gray-900 hover:bg-blue-50'
+                            : 'text-gray-400 hover:bg-blue-50'
+                        }`}
+                      >
+                        {day.date.getDate()}
+                      </button>
+                      {isSunday && (
+                        <span className="text-[9px] font-medium text-red-400 uppercase tracking-wide mt-1">Holiday</span>
+                      )}
+                      {!isSunday && (
+                        <div className="opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button onClick={() => openModal(day.date)}>
+                            <Plus className="w-4 h-4 text-blue-500" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
                     {/* Leave indicators */}
                     {leaves.length > 0 && (
-                      <div className="mt-1.5 space-y-1">
-                        {leaves.length <= 2 ? (
-                          leaves.map((l) => (
-                            <div
-                              key={l.id}
-                              className={`text-[10px] leading-tight font-medium px-1.5 py-0.5 rounded truncate ${
-                                l.leave_type === 'emergency'
-                                  ? 'bg-red-100 text-red-700'
-                                  : 'bg-emerald-100 text-emerald-700'
-                              }`}
-                            >
-                              {l.teachers?.name}
-                            </div>
-                          ))
-                        ) : (
-                          <>
-                            <div
-                              className={`text-[10px] leading-tight font-medium px-1.5 py-0.5 rounded truncate ${
-                                leaves[0].leave_type === 'emergency'
-                                  ? 'bg-red-100 text-red-700'
-                                  : 'bg-emerald-100 text-emerald-700'
-                              }`}
-                            >
-                              {leaves[0].teachers?.name}
-                            </div>
-                            <div className="text-[10px] font-medium text-gray-500 px-1.5">
-                              +{leaves.length - 1} more
-                            </div>
-                          </>
+                      <div className="mt-1 space-y-0.5">
+                        {(isExpanded ? leaves : leaves.slice(0, 2)).map((l) => (
+                          <div
+                            key={l.id}
+                            className={`text-[10px] leading-tight font-medium px-1.5 py-0.5 rounded truncate ${
+                              l.leave_type === 'emergency'
+                                ? 'bg-red-100 text-red-700'
+                                : 'bg-emerald-100 text-emerald-700'
+                            }`}
+                          >
+                            {l.teachers?.name}
+                          </div>
+                        ))}
+                        {!isExpanded && leaves.length > 2 && (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setExpandedCalendarDate(dateStr) }}
+                            className="text-[10px] font-medium text-blue-600 hover:text-blue-800 px-1.5 py-0.5 rounded hover:bg-blue-50 transition-colors"
+                          >
+                            +{leaves.length - 2} more
+                          </button>
+                        )}
+                        {isExpanded && leaves.length > 2 && (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setExpandedCalendarDate(null) }}
+                            className="text-[10px] font-medium text-gray-500 hover:text-gray-700 px-1.5 py-0.5 rounded hover:bg-gray-100 transition-colors"
+                          >
+                            Show less
+                          </button>
                         )}
                       </div>
                     )}
-
-                    {/* Hover Plus icon */}
-                    <div className="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <Plus className="w-4 h-4 text-blue-500" />
-                    </div>
-                  </button>
+                  </div>
                 )
               })}
             </div>
@@ -572,6 +601,12 @@ export default function LeavePage() {
                       <span className="inline-flex items-center gap-1.5">Duration <SortIcon col="duration" /></span>
                     </th>
                     <th className="px-4 py-3 font-semibold text-gray-600">Reason</th>
+                    <th
+                      className="px-4 py-3 font-semibold text-gray-600 cursor-pointer hover:text-gray-900 select-none"
+                      onClick={() => handleSort('updated_at')}
+                    >
+                      <span className="inline-flex items-center gap-1.5">Last Updated <SortIcon col="updated_at" /></span>
+                    </th>
                     <th className="px-4 py-3 font-semibold text-gray-600 w-16"></th>
                   </tr>
                 </thead>
@@ -583,6 +618,13 @@ export default function LeavePage() {
                       <td className="px-4 py-3"><LeaveTypeBadge type={leave.leave_type} /></td>
                       <td className="px-4 py-3"><DurationBadge duration={leave.duration} /></td>
                       <td className="px-4 py-3 text-gray-600 max-w-xs truncate">{leave.reason}</td>
+                      <td className="px-4 py-3 text-gray-500 whitespace-nowrap text-xs">
+                        {leave.updated_at
+                          ? new Date(leave.updated_at).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+                          : leave.created_at
+                          ? new Date(leave.created_at).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+                          : '-'}
+                      </td>
                       <td className="px-4 py-3">
                         <button
                           onClick={() => deleteLeave(leave.id)}
@@ -619,7 +661,8 @@ export default function LeavePage() {
               </button>
             ))}
             <button onClick={async () => {
-              await fetch('http://localhost:8000/api/leave-coverage/detect-all', { method: 'POST' })
+              setLoadingCoverage(true)
+              await fetch(`${import.meta.env.VITE_API_URL}/api/leave-coverage/reset-and-detect`, { method: 'POST' })
               fetchCoverage()
             }} className="ml-auto px-3 py-1.5 text-sm text-gray-500 hover:text-gray-800 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors">
               Refresh
@@ -789,7 +832,7 @@ export default function LeavePage() {
             // Auto-detect coverage conflicts for each saved leave
             if (savedLeaveIds?.length) {
               const results = await Promise.all(savedLeaveIds.map(id =>
-                fetch(`http://localhost:8000/api/leave-coverage/detect/${id}`, { method: 'POST' }).then(r => r.json())
+                fetch(`${import.meta.env.VITE_API_URL}/api/leave-coverage/detect/${id}`, { method: 'POST' }).then(r => r.json())
               ))
               fetchCoverage()
               // Only switch to coverage tab if conflicts were actually detected

@@ -314,18 +314,18 @@ function DeactivateDialog({ isOpen, teacher, onConfirm, onCancel, loading }) {
 
 function TeacherDetail({ teacherId }) {
   const [leaveBalance, setLeaveBalance] = useState([])
-  const [assignments, setAssignments] = useState([])
+  const [slots, setSlots] = useState([])
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
     async function fetchDetail() {
       setLoading(true)
-      const [balanceRes, assignRes] = await Promise.all([
+      const [balanceRes, slotsRes] = await Promise.all([
         supabase.from('teacher_leave_balance').select('*').eq('teacher_id', teacherId),
-        supabase.from('teaching_assignments').select('*, classes(name)').eq('teacher_id', teacherId),
+        supabase.from('timetable_slots').select('*, classes(name)').eq('teacher_id', teacherId).order('day').order('period_number'),
       ])
       setLeaveBalance(balanceRes.data || [])
-      setAssignments(assignRes.data || [])
+      setSlots(slotsRes.data || [])
       setLoading(false)
     }
     fetchDetail()
@@ -375,11 +375,11 @@ function TeacherDetail({ teacherId }) {
         )}
       </div>
 
-      {/* Assignments */}
+      {/* Timetable Slots */}
       <div>
-        <h4 className="text-sm font-semibold text-gray-700 mb-3">Timetable Assignments</h4>
-        {assignments.length === 0 ? (
-          <p className="text-sm text-gray-400">No assignments found</p>
+        <h4 className="text-sm font-semibold text-gray-700 mb-3">Timetable Slots</h4>
+        {slots.length === 0 ? (
+          <p className="text-sm text-gray-400">No timetable slots found</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -392,12 +392,12 @@ function TeacherDetail({ teacherId }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {assignments.map((a) => (
-                  <tr key={a.id}>
-                    <td className="px-3 py-2 text-gray-700">{a.classes?.name || '-'}</td>
-                    <td className="px-3 py-2 text-gray-700">{a.subject || '-'}</td>
-                    <td className="px-3 py-2 text-gray-700 capitalize">{a.day || '-'}</td>
-                    <td className="px-3 py-2 text-gray-700">{a.period || '-'}</td>
+                {slots.map((s) => (
+                  <tr key={s.id}>
+                    <td className="px-3 py-2 text-gray-700">{s.classes?.name || '-'}</td>
+                    <td className="px-3 py-2 text-gray-700">{s.subject || '-'}</td>
+                    <td className="px-3 py-2 text-gray-700">{s.day || '-'}</td>
+                    <td className="px-3 py-2 text-gray-700">P{s.period_number ?? '-'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -419,7 +419,7 @@ export default function TeachersPage() {
   const [editingTeacher, setEditingTeacher] = useState(null)
   const [deactivateTarget, setDeactivateTarget] = useState(null)
   const [deactivating, setDeactivating] = useState(false)
-  const [expandedId, setExpandedId] = useState(null)
+  const [expandedIds, setExpandedIds] = useState(new Set())
   const [allSubjects, setAllSubjects] = useState(FALLBACK_SUBJECTS)
 
   useEffect(() => {
@@ -549,9 +549,13 @@ export default function TeachersPage() {
                   <TeacherRow
                     key={teacher.id}
                     teacher={teacher}
-                    expanded={expandedId === teacher.id}
+                    expanded={expandedIds.has(teacher.id)}
                     onToggleExpand={() =>
-                      setExpandedId(expandedId === teacher.id ? null : teacher.id)
+                      setExpandedIds(prev => {
+                        const next = new Set(prev)
+                        next.has(teacher.id) ? next.delete(teacher.id) : next.add(teacher.id)
+                        return next
+                      })
                     }
                     onEdit={() => openEdit(teacher)}
                     onDeactivate={() => setDeactivateTarget(teacher)}

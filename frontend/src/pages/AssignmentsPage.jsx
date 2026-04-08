@@ -836,7 +836,7 @@ export default function AssignmentsPage() {
                       Total Classes
                     </th>
                     <th className="text-left px-5 py-3 font-semibold text-gray-700">
-                      Max Periods/Day
+                      Max Periods/Day (Limit)
                     </th>
                     <th className="text-left px-5 py-3 font-semibold text-gray-700">Status</th>
                     <th className="w-10"></th>
@@ -873,9 +873,8 @@ export default function AssignmentsPage() {
                           </td>
                           <td className="px-5 py-3 text-gray-700">
                             <span className={isExceeding ? 'text-red-600 font-semibold' : ''}>
-                              {tl.max_periods_per_day ?? 0}
+                              {maxPerDay}
                             </span>
-                            <span className="text-gray-400"> / {maxPerDay}</span>
                           </td>
                           <td className="px-5 py-3">
                             {isExceeding ? (
